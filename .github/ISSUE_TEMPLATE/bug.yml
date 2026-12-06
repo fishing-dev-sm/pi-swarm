@@ -1,0 +1,105 @@
+name: Bug report
+description: Report a reproducible problem with a package in this repository.
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug.
+        Please search existing issues before submitting a new report.
+        Remove API keys, tokens, credentials, and personal data from logs, configuration, and screenshots.
+        Reproduce the issue with extension discovery disabled and only the affected extension loaded when possible.
+        Run `pi -ne -e SOURCE` with `SOURCE` replaced by the exact npm specifier or local extension path reported below.
+        Include the result in the reproduction steps.
+
+  - type: input
+    id: package
+    attributes:
+      label: Package
+      description: Which package is affected?
+      placeholder: "@narumitw/pi-statusline"
+    validations:
+      required: true
+
+  - type: input
+    id: package-version
+    attributes:
+      label: Package version and source
+      description: Include the exact version and npm specifier or local path used to load the package.
+      placeholder: "For example: 1.2.3 from npm:@scope/package@1.2.3"
+    validations:
+      required: true
+
+  - type: input
+    id: pi-version
+    attributes:
+      label: Pi version
+      description: Run `pi --version` and paste the result.
+      placeholder: "For example: 0.84.3"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Include your operating system, architecture, terminal, and relevant runtime versions.
+      placeholder: "For example: Ubuntu 24.04, x64, Ghostty, Node.js 22"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the specific problem, its impact, and any visible error messages.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: >-
+        Provide the smallest set of steps, configuration, or repository that reproduces the problem.
+        Include the extension isolation result, or explain why the check is not possible.
+      placeholder: |
+        1. Install ...
+        2. Configure ...
+        3. Run ...
+        4. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: Describe what you expected to happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Add relevant output or stack traces after removing secrets and personal data.
+      render: shell
+
+  - type: textarea
+    id: additional-context
+    attributes:
+      label: Additional context or screenshots
+      description: Add screenshots, related issues, or any other details that may help diagnose the problem.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-submission checklist
+      options:
+        - label: I searched the existing issues and did not find a duplicate.
+          required: true
+        - label: I removed API keys, tokens, credentials, and other sensitive data.
+          required: true

@@ -1,0 +1,279 @@
+export type VerdictValue = "pass" | "fail" | "uncertain";
+export type VerdictNextStep = "accept" | "revise" | "human_review";
+
+export interface ReviewerVerdict {
+  verdict: VerdictValue;
+  score: number;
+  blocking_issues: string[];
+  non_blocking_issues: string[];
+  evidence_checked: string[];
+  recommended_next_step: VerdictNextStep;
+}
+
+export interface RecordedReviewerVerdict {
+  id: string;
+  taskId: string;
+  reviewerSessionId: string;
+  recordedAt: string;
+  verdict: ReviewerVerdict;
+  immutable: true;
+}
+
+const VALID_VERDICTS = new Set<VerdictValue>(["pass", "fail", "uncertain"]);
+const VALID_NEXT_STEPS = new Set<VerdictNextStep>(["accept", "revise", "human_review"]);
+
+export function validateReviewerVerdict(raw: unknown): ReviewerVerdict {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("Reviewer verdict must be a JSON object");
+  }
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.verdict !== "string" || !VALID_VERDICTS.has(obj.verdict as VerdictValue)) {
+    throw new Error(`Invalid reviewer verdict "${String(obj.verdict)}"`);
+  }
+  if (typeof obj.score !== "number" || !Number.isFinite(obj.score) || obj.score < 0 || obj.score > 1) {
+    throw new Error(`Invalid reviewer verdict score "${String(obj.score)}" (expected 0.0 to 1.0)`);
+  }
+  const blocking_issues = stringList(obj.blocking_issues, "blocking_issues");
+  const non_blocking_issues = stringList(obj.non_blocking_issues, "non_blocking_issues");
+  const evidence_checked = stringList(obj.evidence_checked, "evidence_checked");
+  if (
+    typeof obj.recommended_next_step !== "string" ||
+    !VALID_NEXT_STEPS.has(obj.recommended_next_step as VerdictNextStep)
+  ) {
+    throw new Error(`Invalid recommended_next_step "${String(obj.recommended_next_step)}"`);
+  }
+  return {
+    verdict: obj.verdict as VerdictValue,
+    score: obj.score,
+    blocking_issues,
+    non_blocking_issues,
+    evidence_checked,
+    recommended_next_step: obj.recommended_next_step as VerdictNextStep,
+  };
+}
+
+export function parseReviewerVerdict(text: string): ReviewerVerdict | undefined {
+  const candidates: string[] = [];
+  const fencedRegex = /```(?:json)?\s*([\s\S]*?)```/giu;
+  for (const match of text.matchAll(fencedRegex)) {
+    if (match[1]?.trim()) candidates.push(match[1].trim());
+  }
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    candidates.push(trimmed);
+  } else {
+    const firstBrace = text.indexOf("{");
+    const lastBrace = text.lastIndexOf("}");
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      candidates.push(text.slice(firstBrace, lastBrace + 1));
+    }
+  }
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate) as unknown;
+      return validateReviewerVerdict(parsed);
+    } catch {
+      // Try next candidate block.
+    }
+  }
+  return undefined;
+}
+
+export function formatReviewerTaskEnvelope(
+  task: string,
+  options: { contextFiles?: readonly string[]; readableDirs?: readonly string[] } = {},
+): string {
+  const headerLines = [
+    "[Independent Read-Only Reviewer Contract]",
+    "You are an independent read-only reviewer in a fresh context.",
+    "Evaluate every acceptance criterion against real workspace files, diffs, and concrete evidence.",
+    "Do NOT trust unverified claims of completion and do NOT modify workspace files.",
+    "Return a single strict JSON object with keys:",
+    '  {"verdict": "pass|fail|uncertain", "score": 0.0..1.0, "blocking_issues": [], "non_blocking_issues": [], "evidence_checked": [], "recommended_next_step": "accept|revise|human_review"}',
+  ];
+  if (options.contextFiles?.length) {
+    headerLines.push("", "Required project files to read first:");
+    for (const file of options.contextFiles) headerLines.push(`- ${file}`);
+  }
+  if (options.readableDirs?.length) {
+    headerLines.push("", "Additional readable directories:");
+    for (const dir of options.readableDirs) headerLines.push(`- ${dir}`);
+  }
+  headerLines.push("", "Review assignment:", task);
+  return headerLines.join("\n");
+}
+
+export function formatContextPrefix(options: {
+  contextFiles?: readonly string[];
+  readableDirs?: readonly string[];
+}): string {
+  const lines: string[] = [];
+  if (options.contextFiles?.length) {
+    lines.push("[Required Project Context Files — read these before acting]");
+    for (const file of options.contextFiles) lines.push(`- ${file}`);
+  }
+  if (options.readableDirs?.length) {
+    lines.push("[Additional Readable Asset / Reference Directories]");
+    for (const dir of options.readableDirs) lines.push(`- ${dir}`);
+  }
+  return lines.length > 0 ? `${lines.join("\n")}\n\n` : "";
+}
+
+/**
+ * Protocol-level immutable verdict registry held by the Lead controller.
+ * Only messages arriving from an authenticated `reviewer` session may append verdicts;
+ * neither the Lead nor any implementer can overwrite or forge a recorded verdict.
+ */
+export class ReviewerVerdictStore {
+  private readonly records: RecordedReviewerVerdict[] = [];
+  private readonly byMessageId = new Map<string, RecordedReviewerVerdict>();
+
+  recordFromReviewer(params: {
+    messageId: string;
+    taskId: string;
+    senderSessionId: string;
+    senderRole: string;
+    verdict: ReviewerVerdict;
+    recordedAt: string;
+  }): RecordedReviewerVerdict {
+    if (params.senderRole !== "reviewer") {
+      throw new Error(
+        `Protocol violation: only a reviewer session may emit an authoritative verdict (got role="${params.senderRole}")`,
+      );
+    }
+    const existing = this.byMessageId.get(params.messageId);
+    if (existing) {
+      throw new Error(
+        `Protocol violation: verdict for message "${params.messageId}" is immutable and cannot be overwritten`,
+      );
+    }
+    const frozen: RecordedReviewerVerdict = Object.freeze({
+      id: params.messageId,
+      taskId: params.taskId,
+      reviewerSessionId: params.senderSessionId,
+      recordedAt: params.recordedAt,
+      verdict: Object.freeze({
+        ...params.verdict,
+        blocking_issues: [...params.verdict.blocking_issues],
+        non_blocking_issues: [...params.verdict.non_blocking_issues],
+        evidence_checked: [...params.verdict.evidence_checked],
+      }),
+      immutable: true,
+    });
+    this.records.push(frozen);
+    this.byMessageId.set(params.messageId, frozen);
+    return frozen;
+  }
+
+  list(taskId?: string): readonly RecordedReviewerVerdict[] {
+    return taskId ? this.records.filter((r) => r.taskId === taskId) : [...this.records];
+  }
+
+  latestForTask(taskId: string): RecordedReviewerVerdict | undefined {
+    for (let i = this.records.length - 1; i >= 0; i -= 1) {
+      const rec = this.records[i];
+      if (rec?.taskId === taskId) return rec;
+    }
+    return undefined;
+  }
+
+  hasPassingVerdict(taskId: string): boolean {
+    return this.records.some((rec) => rec.taskId === taskId && rec.verdict.verdict === "pass");
+  }
+
+  consecutiveFailsForTask(taskId: string): number {
+    let count = 0;
+    for (let i = this.records.length - 1; i >= 0; i -= 1) {
+      const rec = this.records[i];
+      if (rec?.taskId !== taskId) continue;
+      if (rec.verdict.verdict === "fail") {
+        count += 1;
+      } else {
+        break;
+      }
+    }
+    return count;
+  }
+
+  clear(): void {
+    this.records.length = 0;
+    this.byMessageId.clear();
+  }
+}
+
+export const MAX_CONSECUTIVE_REVIEWER_FAILS = 2;
+
+export function inferModelFamily(modelRef: string): string {
+  const lower = modelRef.toLowerCase();
+  if (lower.includes("claude")) return "claude";
+  if (lower.includes("gemini")) return "gemini";
+  if (lower.includes("deepseek")) return "deepseek";
+  if (lower.includes("kimi") || lower.includes("moonshot") || /\/k3(\b|[-_.])/u.test(lower)) return "kimi";
+  if (lower.includes("qwen")) return "qwen";
+  if (lower.includes("glm")) return "glm";
+  if (lower.includes("gpt") || lower.includes("o1") || lower.includes("o3") || lower.includes("o4")) return "openai";
+  const stripped = lower.replace(/^(?:pi|agy):/u, "");
+  return stripped.split(/[/:]/u)[0] || "unknown";
+}
+
+export interface ReviewerModelCandidate {
+  ref: string;
+  sawQuota?: boolean;
+}
+
+/**
+ * Picks up to 2 real concrete models from a different model family than the implementer,
+ * excluding recently quota-exhausted models. Never invents nonexistent model names.
+ */
+export function suggestCrossFamilyReviewerModels(
+  implementerModelRef: string | undefined,
+  candidates: readonly ReviewerModelCandidate[],
+): string[] {
+  const implFamily = implementerModelRef ? inferModelFamily(implementerModelRef) : "";
+  const seenFamilies = new Set<string>();
+  const picked: string[] = [];
+  for (const candidate of candidates) {
+    if (candidate.sawQuota) continue;
+    const family = inferModelFamily(candidate.ref);
+    if (implFamily && family === implFamily) continue;
+    if (seenFamilies.has(family)) continue;
+    seenFamilies.add(family);
+    picked.push(candidate.ref);
+    if (picked.length >= 2) break;
+  }
+  return picked;
+}
+
+export function formatReviewGovernanceReminder(params: {
+  policy: "suggest" | "required";
+  taskId: string;
+  implementerName: string;
+  implementerModel?: string;
+  suggestedReviewerModels: readonly string[];
+}): string {
+  const modelHint =
+    params.suggestedReviewerModels.length > 0
+      ? ` Recommended cross-family reviewer model(s): ${params.suggestedReviewerModels.join(" or ")}.`
+      : "";
+  if (params.policy === "required") {
+    return `\n\n[Swarm Governance — Review Required] Implementer ${params.implementerName} reported results for task "${params.taskId}", and no independent reviewer "pass" verdict is recorded yet. Before closing out this task, spawn an independent read-only reviewer (role="reviewer") to verify real files/diffs.${modelHint}`;
+  }
+  return `\n\n[Swarm Governance — Review Suggested] Implementer ${params.implementerName} reported results for task "${params.taskId}" with no independent reviewer verdict yet. For substantive code/doc/hardware changes, consider spawning role="reviewer" in a fresh read-only context.${modelHint}`;
+}
+
+export function formatReviewerEscalationNotice(params: {
+  taskId: string;
+  consecutiveFails: number;
+  blockingIssues: readonly string[];
+}): string {
+  const issueText =
+    params.blockingIssues.length > 0 ? ` Blocking issues: ${params.blockingIssues.slice(0, 5).join("; ")}.` : "";
+  return `\n\n[Swarm Escalation — Reviewer Circuit Open] Task "${params.taskId}" has received ${params.consecutiveFails} consecutive reviewer "fail" verdicts.${issueText} Stop the implementer/reviewer retry loop and escalate to the human user for a decision.`;
+}
+
+function stringList(value: unknown, field: string): string[] {
+  if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) {
+    throw new Error(`Reviewer verdict ${field} must be an array of strings`);
+  }
+  return value as string[];
+}
