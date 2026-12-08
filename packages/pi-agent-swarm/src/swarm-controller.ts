@@ -4,6 +4,8 @@ import { readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:f
 import { basename, dirname, join, resolve, sep } from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type {
+  BeforeAgentStartEvent,
+  BeforeAgentStartEventResult,
   CacheWarmingDecisionEvent,
   CacheWarmingDecisionEventResult,
   ExtensionAPI,
@@ -60,12 +62,22 @@ import {
   workerLineagePaths,
 } from "./context-recycling.js";
 import { parseExternalCommand } from "./external.js";
-import { type ExternalContextUsageReport, type ExternalDirectState, ExternalRuntimeHost } from "./external-runtime.js";
+import {
+  type ExternalContextUsageReport,
+  type ExternalDirectState,
+  ExternalRuntimeHost,
+  type ExternalWorkerInputResult,
+} from "./external-runtime.js";
 import { type FanoutBranchSpec, type FanoutJoinSummary, joinFanoutBranches, precheckFanoutBatch } from "./fanout.js";
 import { buildRosterBadge, DEFAULT_TERMINAL_COLUMNS, type LeaderGenerationBadgeInfo } from "./footer.js";
 import { consumeLaunchEnvelope, launchEnvelopeEnvironment, type SwarmLaunchEnvelope } from "./launch-envelope.js";
 import { createPiLauncher, type PiLauncher } from "./launcher.js";
 import { LeadMcpBridge } from "./lead-mcp-bridge.js";
+import {
+  evaluateLeaderToolCallGuard,
+  formatLeaderNoMissionAnchor,
+  LEADER_NO_MISSION_ANCHOR_CUSTOM_TYPE,
+} from "./leader-guard.js";
 import type { LeaderHandoffBridgeEntry } from "./leader-handoff-bridge.js";
 import {
   findLeaderLineage,
@@ -127,11 +139,15 @@ import { runPreFlightProbes } from "./profile-probe.js";
 import {
   detectProjectProfileHints,
   formatProfileCatalogSummary,
+  formatVerticalCapabilitiesHint,
   isReadOnlyRole,
   isWorkerRole,
+  listDesignQcPairs,
   loadProfileCatalog,
-  READONLY_EXCLUDED_TOOLS,
   type ResolvedWorkerProfile,
+  resolveCompanionReviewerProfile,
+  resolveQcTargetProfile,
+  resolveReadOnlyExcludedTools,
   resolveWorkerProfile,
   type SwarmRole,
   type WorkerRole,
@@ -154,7 +170,10 @@ import { SWARM_MESSAGE_TYPE, type SwarmMessageDetails } from "./renderer.js";
 import { type AcquiredResourceLease, ResourceLeaseManager } from "./resource-lease.js";
 import {
   formatContextPrefix,
+  formatQcProfileMismatchNotice,
+  formatQcRevisionGuidance,
   formatReviewerEscalationNotice,
+  formatReviewerMissingVerdictNotice,
   formatReviewerTaskEnvelope,
   formatReviewGovernanceReminder,
   MAX_CONSECUTIVE_REVIEWER_FAILS,
@@ -189,6 +208,7 @@ const LEADER_GEN_STATUS_KEY = "swarm-leader-gen";
 const MISSION_STATUS_KEY = "swarm-mission";
 const MISSION_CUSTOM_TYPE = "pi-agent-swarm:mission-timeout";
 export const LEADER_ACTIVATION_ENTRY_TYPE = "pi-agent-swarm:leader-activation";
+const LEADER_VERTICAL_CAPABILITIES_CUSTOM_TYPE = "pi-agent-swarm:vertical-capabilities";
 const DEFAULT_LAUNCH_TIMEOUT_MS = 15_000;
 const DEFAULT_POLL_INTERVAL_MS = 100;
 const RELOAD_HANDOFF_TTL_MS = 30_000;
@@ -274,6 +294,8 @@ export interface SwarmCatalogResult {
     budgetTier: string;
     orchestration: string;
     denyAsReviewer: boolean;
+    reviewerProfile?: string;
+    qcFor?: string;
     resources: string[];
   }>;
   profileWarnings: string[];
@@ -435,6 +457,9 @@ export class SwarmController {
   private readonly resizeListener = () => this.onTerminalResize();
   private resizeWatching = false;
   private readonly pendingKickoffIds = new Set<string>();
+  private readonly pendingKickoffOwners = new Map<string, string>();
+  private externalWorkerTurnQueue: Promise<void> = Promise.resolve();
+  private lastExternalWorkerMessageId: string | undefined;
   private readonly ledger: SwarmLedger;
   private readonly budgetTracker: SwarmBudgetTracker;
   private readonly cacheWarmingPolicy = new SwarmCacheWarmingPolicy();
@@ -448,7 +473,13 @@ export class SwarmController {
   private externalLeaderUsage: ExternalContextUsageReport | undefined;
   private readonly pendingReviewTasks = new Map<
     string,
-    { implementerSessionId: string; implementerName: string; implementerModel: string }
+    {
+      implementerSessionId: string;
+      implementerName: string;
+      implementerModel: string;
+      implementerProfile: string;
+      recommendedReviewerProfile?: string;
+    }
   >();
   private activeMission: SwarmMissionRecord | undefined;
   private missionTimer: ReturnType<typeof setTimeout> | undefined;
@@ -462,6 +493,8 @@ export class SwarmController {
   private leaderMaxGenerations: number | null | undefined;
   private sessionRole: SwarmRole = "solo";
   private sessionProfile = "default";
+  private verticalCapabilitiesDisclosed = false;
+  private noMissionAnchorDisclosed = false;
   private sessionRuntime: SwarmEngineKind = "pi";
   private sessionRuntimeModel: string | undefined;
   private sessionReadableDirs: string[] = [];
@@ -512,6 +545,9 @@ export class SwarmController {
         if (state.active) {
           this.activeDirectRuntime = state;
           this.cacheWarmingPolicy.resetWaitWindow();
+          if (this.activeContext) {
+            this.syncExternalDirectPolicy(this.activeContext);
+          }
         } else if (!this.activeDirectRuntime || this.activeDirectRuntime.runtimeId === state.runtimeId) {
           this.activeDirectRuntime = undefined;
           this.externalLeaderUsage = undefined;
@@ -555,6 +591,15 @@ export class SwarmController {
           }
         }
       },
+      onWorkerInputCompleted: (result) => {
+        const ctx = this.activeContext;
+        if (!ctx || this.sessionRuntime !== "agy") return;
+        const activeSid = ctx.sessionManager.getSessionId();
+        if (result.sessionId !== activeSid) return;
+        const owner = ctx.sessionManager;
+        const ownerGeneration = this.generation;
+        void this.track(this.relayExternalWorkerInputResult(ctx, result, owner, ownerGeneration));
+      },
       now: () => this.deps.now(),
       randomId: (prefix) => this.deps.randomId(prefix),
     });
@@ -563,6 +608,7 @@ export class SwarmController {
       {
         getContext: () => this.activeContext,
         getRole: () => this.sessionRole,
+        getVerticalCapabilitiesHint: (ctx) => this.buildLeaderVerticalCapabilitiesHint(ctx),
         activateLeader: (ctx, input) => this.activateLeader(ctx, input),
         catalog: (ctx) => this.catalog(ctx),
         spawn: (ctx, input) => this.spawn(ctx, input),
@@ -630,6 +676,9 @@ export class SwarmController {
             ...(ext.model ? { model: ext.model } : {}),
             ...(ext.thoughtLevel ? { thoughtLevel: ext.thoughtLevel } : {}),
             ...(ext.mode ? { mode: ext.mode } : {}),
+            orchestrationMode: "leader_orchestrator",
+            missionActive: false,
+            requireMissionStart: this.isMissionStartRequired(),
             handoffPrompt,
           },
           this.controller.signal,
@@ -692,6 +741,9 @@ export class SwarmController {
           ...(ext.model ? { model: ext.model } : {}),
           ...(ext.thoughtLevel ? { thoughtLevel: ext.thoughtLevel } : {}),
           ...(ext.mode ? { mode: ext.mode } : {}),
+          orchestrationMode: "leader_orchestrator",
+          missionActive: false,
+          requireMissionStart: this.isMissionStartRequired(),
           handoffPrompt,
         },
         this.controller.signal,
@@ -712,6 +764,9 @@ export class SwarmController {
     this.externalAutoNameMessages.length = 0;
     this.stopExternalTurnSubscription();
     this.pendingKickoffIds.clear();
+    this.pendingKickoffOwners.clear();
+    this.externalWorkerTurnQueue = Promise.resolve();
+    this.lastExternalWorkerMessageId = undefined;
     this.verdictStore.clear();
     this.budgetTracker.clear();
     this.cacheWarmingPolicy.resetWaitWindow();
@@ -728,6 +783,8 @@ export class SwarmController {
     this.leaderMaxGenerations = undefined;
     this.sessionRole = "solo";
     this.sessionProfile = "default";
+    this.verticalCapabilitiesDisclosed = false;
+    this.noMissionAnchorDisclosed = false;
     this.sessionRuntime = "pi";
     this.sessionRuntimeModel = undefined;
     this.sessionReadableDirs = [];
@@ -769,6 +826,7 @@ export class SwarmController {
           if (!this.isCurrent(owner, ownerGeneration)) return;
           this.activateSwarmToolsForRole(ctx);
           await this.syncLeadMcpBridge(ctx, owner, ownerGeneration);
+          this.syncExternalDirectPolicy(ctx);
           await this.renderFooterStatus(ctx);
           return;
         }
@@ -802,6 +860,7 @@ export class SwarmController {
           await this.restoreMissionOnReload(ctx, owner, ownerGeneration);
           if (!this.isCurrent(owner, ownerGeneration)) return;
         }
+        this.syncExternalDirectPolicy(ctx);
         await this.renderFooterStatus(ctx);
         return;
       }
@@ -815,6 +874,7 @@ export class SwarmController {
       this.defaultLead = false;
       this.autoNameEligible = true;
       await this.syncLeadMcpBridge(ctx, owner, ownerGeneration);
+      this.syncExternalDirectPolicy(ctx);
       await this.renderFooterStatus(ctx);
       return;
     }
@@ -1182,6 +1242,9 @@ export class SwarmController {
     const toolsText = this.settings.get().settings.leaderRecycling.enabled
       ? "session_spawn, session_bus, leader_handoff"
       : "session_spawn, session_bus";
+    const verticalHint = this.buildLeaderVerticalCapabilitiesHint(ctx);
+    this.verticalCapabilitiesDisclosed = true;
+    const baseMessage = `Swarm LEADER mode activated (${input.trigger}). Unlocked orchestration tools: ${toolsText}.`;
     return {
       activated: true,
       alreadyLead: false,
@@ -1189,7 +1252,7 @@ export class SwarmController {
       trigger: input.trigger,
       reason,
       ...(normalizedWorkstreams.length > 0 ? { workstreams: normalizedWorkstreams } : {}),
-      message: `Swarm LEADER mode activated (${input.trigger}). Unlocked orchestration tools: ${toolsText}.`,
+      message: verticalHint ? `${baseMessage}\n\n${verticalHint}` : baseMessage,
     };
   }
 
@@ -1226,7 +1289,9 @@ export class SwarmController {
     });
     // Documented intentional prefix transition: purely additive unlock of swarm tools when
     // promoting SOLO -> LEADER. Subsequent ordinary turns keep the active tool list stable.
+    this.noMissionAnchorDisclosed = false;
     this.activateSwarmToolsForRole(ctx);
+    this.syncExternalDirectPolicy(ctx);
     await this.renderFooterStatus(ctx);
     if (metadata.notify) {
       this.notify(ctx, `Swarm LEADER mode activated (${metadata.trigger}).`, "info");
@@ -1264,9 +1329,110 @@ export class SwarmController {
     this.quotaSeenByModel.set(modelRef, this.deps.now());
   }
 
+  private resolveActiveSessionProfile(): string | undefined {
+    if (this.sessionProfile && this.sessionProfile !== "default") {
+      return this.sessionProfile;
+    }
+    const envProfile = this.deps.environment?.PI_ACTIVE_PROFILE?.trim();
+    return envProfile && envProfile !== "default" ? envProfile : undefined;
+  }
+
+  private loadCurrentProfileCatalog() {
+    const settings = this.settings.get().settings;
+    return loadProfileCatalog({
+      ...(settings.profilesDir ? { profilesDir: settings.profilesDir } : {}),
+      ...(settings.allowedProfiles ? { allowedProfiles: settings.allowedProfiles } : {}),
+    });
+  }
+
+  buildLeaderVerticalCapabilitiesHint(ctx: ExtensionContext): string | undefined {
+    const profileCatalog = this.loadCurrentProfileCatalog();
+    const projectHints = detectProjectProfileHints(ctx.cwd, profileCatalog);
+    const activeProfile = this.resolveActiveSessionProfile();
+    return formatVerticalCapabilitiesHint(profileCatalog, projectHints, {
+      ...(activeProfile ? { activeProfile } : {}),
+    });
+  }
+
+  private isMissionStartRequired(): boolean {
+    const mc = this.settings.get().settings.missionCountdown;
+    return mc.enabled && mc.requireBeforeSpawn;
+  }
+
+  private syncExternalDirectPolicy(ctx: ExtensionContext): void {
+    if (isWorkerRole(this.sessionRole)) return;
+    const orchestrationMode =
+      this.sessionRole === "lead" && this.leaderSnapshot(ctx).isLead ? "leader_orchestrator" : "solo";
+    this.externalRuntime.publishDirectPolicy({
+      ...(this.activeDirectRuntime?.runtimeId ? { runtimeId: this.activeDirectRuntime.runtimeId } : {}),
+      sessionId: ctx.sessionManager.getSessionId(),
+      orchestrationMode,
+      missionActive: isMissionLive(this.activeMission),
+      requireMissionStart: this.isMissionStartRequired(),
+    });
+  }
+
+  async beforeAgentStart(
+    event: BeforeAgentStartEvent,
+    ctx: ExtensionContext,
+  ): Promise<BeforeAgentStartEventResult | undefined> {
+    const leaderAdvisory = await this.leaderRuntime.beforeAgentStart(event, ctx);
+    const tailChunks: string[] = [];
+    let primaryCustomType: string = LEADER_VERTICAL_CAPABILITIES_CUSTOM_TYPE;
+    if (this.sessionRole === "lead" && this.leaderSnapshot(ctx).isLead && !this.verticalCapabilitiesDisclosed) {
+      const verticalHint = this.buildLeaderVerticalCapabilitiesHint(ctx);
+      this.verticalCapabilitiesDisclosed = true;
+      if (verticalHint) tailChunks.push(verticalHint);
+    }
+    if (
+      this.sessionRole === "lead" &&
+      this.leaderSnapshot(ctx).isLead &&
+      this.isMissionStartRequired() &&
+      !isMissionLive(this.activeMission) &&
+      !this.noMissionAnchorDisclosed
+    ) {
+      const isDirect = this.isExternalDirectLeadActive(ctx);
+      tailChunks.push(
+        formatLeaderNoMissionAnchor(isDirect ? "swarm_bus" : "session_bus", isDirect ? "swarm_spawn" : "session_spawn"),
+      );
+      this.noMissionAnchorDisclosed = true;
+      if (tailChunks.length === 1) {
+        primaryCustomType = LEADER_NO_MISSION_ANCHOR_CUSTOM_TYPE;
+      }
+    }
+    if (tailChunks.length === 0) return leaderAdvisory;
+    const combinedTail = tailChunks.join("\n\n");
+    if (!leaderAdvisory?.message) {
+      return {
+        ...leaderAdvisory,
+        message: {
+          customType: primaryCustomType,
+          content: combinedTail,
+          display: false,
+        },
+      };
+    }
+    const existingContent = leaderAdvisory.message.content;
+    const mergedContent =
+      typeof existingContent === "string"
+        ? `${combinedTail}\n\n${existingContent}`
+        : [{ type: "text" as const, text: combinedTail }, ...existingContent];
+    return {
+      ...leaderAdvisory,
+      message: {
+        ...leaderAdvisory.message,
+        content: mergedContent,
+      },
+    };
+  }
+
   beforeToolCall(event: ToolCallEvent): ToolCallEventResult | undefined {
     const leaderBlock = this.leaderRuntime.beforeToolCall(event);
     if (leaderBlock) return leaderBlock;
+    if (this.sessionRole === "lead") {
+      const orchestrationGuard = evaluateLeaderToolCallGuard(event.toolName, (event as { input?: unknown }).input);
+      if (orchestrationGuard) return orchestrationGuard;
+    }
     if (
       this.sessionRole === "solo" &&
       (event.toolName === "session_spawn" || event.toolName === "session_bus" || event.toolName === "leader_handoff")
@@ -1285,35 +1451,50 @@ export class SwarmController {
         reason: `Tool "${event.toolName}" is disabled for worker swarm role "${this.sessionRole}".`,
       };
     }
-    if (isReadOnlyRole(this.sessionRole) && (READONLY_EXCLUDED_TOOLS as readonly string[]).includes(event.toolName)) {
-      return {
-        block: true,
-        reason: `Tool "${event.toolName}" is disabled for read-only swarm role "${this.sessionRole}".`,
-      };
+    if (isReadOnlyRole(this.sessionRole)) {
+      const settings = this.settings.get().settings;
+      const excludedTools = resolveReadOnlyExcludedTools(this.sessionProfile, {
+        ...(settings.profilesDir ? { profilesDir: settings.profilesDir } : {}),
+        ...(settings.allowedProfiles ? { allowedProfiles: settings.allowedProfiles } : {}),
+      });
+      if (excludedTools.includes(event.toolName)) {
+        return {
+          block: true,
+          reason: `Tool "${event.toolName}" is disabled for read-only swarm role "${this.sessionRole}" (profile="${this.sessionProfile}").`,
+        };
+      }
     }
     return undefined;
   }
 
   catalog(ctx: ExtensionContext): SwarmCatalogResult {
     const settings = this.settings.get().settings;
-    const profileCatalog = loadProfileCatalog({
-      ...(settings.profilesDir ? { profilesDir: settings.profilesDir } : {}),
-      ...(settings.allowedProfiles ? { allowedProfiles: settings.allowedProfiles } : {}),
-    });
+    const profileCatalog = this.loadCurrentProfileCatalog();
     const projectHints = detectProjectProfileHints(ctx.cwd, profileCatalog);
     const orgLoaded = loadProjectOrgConfig(ctx.cwd);
     const models = buildModelCatalog(ctx, this.externalRuntimes, this.quotaSeenByModel);
+    const designQcPairs = listDesignQcPairs(profileCatalog);
     const profiles = [...profileCatalog.profiles.values()]
       .sort((a, b) => a.id.localeCompare(b.id))
-      .map((doc) => ({
-        id: doc.id,
-        summary: doc.summary,
-        budgetTier: doc.budgetTier,
-        orchestration: doc.orchestration,
-        denyAsReviewer: doc.readonlyOverlay?.denyAsReviewer === true,
-        resources: doc.resources.map((r) => r.id),
-      }));
+      .map((doc) => {
+        const reviewerProfile = resolveCompanionReviewerProfile(doc.id, profileCatalog);
+        const qcFor = resolveQcTargetProfile(doc.id, profileCatalog);
+        return {
+          id: doc.id,
+          summary: doc.summary,
+          budgetTier: doc.budgetTier,
+          orchestration: doc.orchestration,
+          denyAsReviewer: doc.readonlyOverlay?.denyAsReviewer === true,
+          ...(reviewerProfile ? { reviewerProfile } : {}),
+          ...(qcFor ? { qcFor } : {}),
+          resources: doc.resources.map((r) => r.id),
+        };
+      });
     const effectiveReview = orgLoaded.config.reviewPolicy ?? settings.reviewPolicy;
+    const qcPairingGuidance =
+      designQcPairs.length > 0
+        ? ` Dedicated final-draft QC gates: ${designQcPairs.map((pair) => `profile "${pair.designProfileId}" deliverables must be QC-verified with role="reviewer" and profile="${pair.qcProfileId}" before sign-off`).join("; ")}.`
+        : "";
     const sections = [
       `Org: ${orgLoaded.config.version} (${orgLoaded.source}, reviewPolicy: ${effectiveReview}, roles: ${Object.keys(orgLoaded.config.roles).join(", ")})`,
       "",
@@ -1330,7 +1511,7 @@ export class SwarmController {
       "Concrete models:",
       formatModelCatalogSummary(models) || "- (no models enumerated)",
       "",
-      'Reviewer guidance: For substantive implementer changes, spawn role="reviewer" with a different concrete model family than the implementer.',
+      `Reviewer guidance: For substantive implementer changes, spawn role="reviewer" with a different concrete model family than the implementer.${qcPairingGuidance}`,
     ];
     return {
       profilesDir: profileCatalog.profilesDir,
@@ -1382,10 +1563,12 @@ export class SwarmController {
     throwIfAborted(signal, "Pi Agent Swarm leader handoff aborted");
     let effectiveContent = content;
     if (this.pendingReviewTasks.size > 0) {
-      const pendingLines = [...this.pendingReviewTasks.entries()].map(
-        ([taskId, info]) =>
-          `- task "${taskId}" (implementer: ${info.implementerName}, model: ${info.implementerModel})`,
-      );
+      const pendingLines = [...this.pendingReviewTasks.entries()].map(([taskId, info]) => {
+        const qcPart = info.recommendedReviewerProfile
+          ? `, required QC profile: ${info.recommendedReviewerProfile}`
+          : "";
+        return `- task "${taskId}" (implementer: ${info.implementerName}, model: ${info.implementerModel}${qcPart})`;
+      });
       const suffix = `\n\n[Pending Independent Review]\n${pendingLines.join("\n")}`;
       const combined = `${content.remainingWork}${suffix}`;
       if (Buffer.byteLength(combined, "utf8") <= 8_192) {
@@ -1586,7 +1769,9 @@ export class SwarmController {
       await writeActiveMission(ctx.cwd, record);
       if (!this.isCurrent(ctx)) throw staleError();
       this.activeMission = record;
+      this.noMissionAnchorDisclosed = false;
       this.armMissionTimers(ctx, record);
+      this.syncExternalDirectPolicy(ctx);
       this.recordLedger(ctx.cwd, {
         event: "mission_started",
         task_id: record.missionId,
@@ -1617,12 +1802,41 @@ export class SwarmController {
         ...(input.outcome ? { outcome: input.outcome } : {}),
         ...(input.residuals ? { residuals: input.residuals } : {}),
       });
+      const pendingDedicatedQcTasks = [...this.pendingReviewTasks.entries()].filter(([, info]) =>
+        Boolean(info.recommendedReviewerProfile),
+      );
+      // Enforce independent reviewer sign-off before claiming "achieved" (both dedicated QC pairs
+      // such as pcb -> pcb_qc and ordinary implementer deliverables when reviewPolicy !== "off"),
+      // while never deadlocking timeout convergence or explicit with_residuals completion.
+      if (!isMissionConverging(this.activeMission) && validated.outcome !== "with_residuals") {
+        if (pendingDedicatedQcTasks.length > 0) {
+          const detailList = pendingDedicatedQcTasks
+            .map(
+              ([taskId, info]) =>
+                `${info.implementerProfile} task "${taskId}" (${info.implementerName}) requires final-draft QC via role="reviewer", profile="${info.recommendedReviewerProfile}"`,
+            )
+            .join("; ");
+          throw new Error(
+            `Cannot complete mission as "achieved" before final-draft QC passes: ${detailList}. Spawn the independent read-only QC reviewer first, or call mission complete with outcome="with_residuals" and explicit residuals if QC must be deferred.`,
+          );
+        }
+        if (this.pendingReviewTasks.size > 0 && this.effectiveReviewPolicy(ctx.cwd) !== "off") {
+          const detailList = [...this.pendingReviewTasks.entries()]
+            .map(([taskId, info]) => `task "${taskId}" (${info.implementerName}, model: ${info.implementerModel})`)
+            .join("; ");
+          throw new Error(
+            `Cannot complete mission as "achieved" before independent read-only reviewer verification passes: ${detailList}. Spawn an independent read-only reviewer (role="reviewer", preferring a different model family) to obtain a passing JSON verdict first, or call mission complete with outcome="with_residuals" and explicit residuals.`,
+          );
+        }
+      }
       const mergedResiduals = [...validated.residuals];
       // During timeout convergence (or explicit with_residuals), never block completion on M3 reviewPolicy;
       // surface any unreviewed implementer tasks transparently inside residuals.
       if (this.pendingReviewTasks.size > 0) {
         for (const [taskId, info] of this.pendingReviewTasks) {
-          const note = `Unreviewed implementer task "${taskId}" (${info.implementerName})`;
+          const note = info.recommendedReviewerProfile
+            ? `Unreviewed ${info.implementerProfile} task "${taskId}" (${info.implementerName}) — final-draft QC via role="reviewer", profile="${info.recommendedReviewerProfile}" not yet passed`
+            : `Unreviewed implementer task "${taskId}" (${info.implementerName})`;
           if (!mergedResiduals.some((r) => r.includes(taskId))) {
             mergedResiduals.push(note);
           }
@@ -1698,6 +1912,8 @@ export class SwarmController {
     const current = this.activeMission;
     this.stopMissionTimers();
     this.activeMission = undefined;
+    this.noMissionAnchorDisclosed = false;
+    this.syncExternalDirectPolicy(ctx);
     await this.renderFooterStatus(ctx);
     if (!current) return undefined;
     if (this.isExternalDirectLeadActive(ctx) && this.activeDirectRuntime) {
@@ -1869,7 +2085,11 @@ export class SwarmController {
       `Mission "${current.missionId}" autonomously auto-closed after exceeding its ${current.estimatedMinutes}m estimate and wrap-up window without an explicit complete call.`,
     ];
     for (const [taskId, info] of this.pendingReviewTasks) {
-      residuals.push(`Unreviewed implementer task "${taskId}" (${info.implementerName})`);
+      residuals.push(
+        info.recommendedReviewerProfile
+          ? `Unreviewed ${info.implementerProfile} task "${taskId}" (${info.implementerName}) — final-draft QC via role="reviewer", profile="${info.recommendedReviewerProfile}" not yet passed`
+          : `Unreviewed implementer task "${taskId}" (${info.implementerName})`,
+      );
     }
     await this.closeActiveMission(
       ctx,
@@ -2017,9 +2237,12 @@ export class SwarmController {
     const sessionId = ctx.sessionManager.getSessionId();
     const isLead = this.leadSessionId === sessionId || (!this.membership && this.defaultLead);
     const direct = isLead && this.activeDirectRuntime?.active ? this.activeDirectRuntime : undefined;
+    const pendingKickoffOwners =
+      this.pendingKickoffOwners.size > 0 ? Object.fromEntries(this.pendingKickoffOwners.entries()) : undefined;
     return {
       isLead,
       pendingKickoffIds: [...this.pendingKickoffIds],
+      ...(pendingKickoffOwners ? { pendingKickoffOwners } : {}),
       invite: this.membership?.invite,
       groupDirectory: this.membership?.transport.endpointManifest?.directory,
       acceptsRequests: this.membership?.acceptsRequests ?? false,
@@ -2046,6 +2269,17 @@ export class SwarmController {
     const pending = lineage.pendingKickoffIds;
     if (Array.isArray(pending)) {
       for (const id of pending) if (typeof id === "string") this.pendingKickoffIds.add(id);
+    }
+    if (entry.pendingKickoffOwners && typeof entry.pendingKickoffOwners === "object") {
+      for (const [kickoffId, ownerSessionId] of Object.entries(entry.pendingKickoffOwners)) {
+        if (
+          typeof kickoffId === "string" &&
+          typeof ownerSessionId === "string" &&
+          this.pendingKickoffIds.has(kickoffId)
+        ) {
+          this.pendingKickoffOwners.set(kickoffId, ownerSessionId);
+        }
+      }
     }
     await this.validateWorkerOwnership(ctx, entry.previousSessionId);
   }
@@ -2119,6 +2353,13 @@ export class SwarmController {
         const self = this.membership?.transport.peerDescription;
         if (!self) throw new Error("The successor leader has no restored group membership.");
         await this.setLead(ctx, self, this.controller.signal, false);
+        if (this.pendingKickoffIds.size > 0) {
+          const livePeers = await this.membership?.transport.listPeers(this.controller.signal).catch(() => undefined);
+          if (livePeers && this.isCurrent(ctx)) {
+            const livePeerIds = new Set(livePeers.map((p) => p.sessionId).filter((id) => id !== self.sessionId));
+            this.pruneDeadPendingKickoffs(livePeerIds);
+          }
+        }
       });
     }
     await recover("Could not rebind worker lineages to the committed leader", () =>
@@ -2359,6 +2600,7 @@ export class SwarmController {
         const membership = this.membership;
         this.membership = undefined;
         this.pendingKickoffIds.clear();
+        this.pendingKickoffOwners.clear();
         try {
           await membership.transport.stop();
         } finally {
@@ -2700,6 +2942,11 @@ export class SwarmController {
     ) {
       throw staleError();
     }
+    const selfSessionId = membership.transport.peerDescription.sessionId;
+    if (!discovery.saturated && this.pendingKickoffIds.size > 0) {
+      const livePeerIds = new Set(discovery.peers.map((peer) => peer.sessionId).filter((id) => id !== selfSessionId));
+      this.pruneDeadPendingKickoffs(livePeerIds);
+    }
     const enrichedPeers: SwarmListedPeer[] = discovery.peers.map((peer) => {
       const childMeta = this.childRecords.get(peer.sessionId);
       if (!childMeta) return peer;
@@ -2740,9 +2987,11 @@ export class SwarmController {
     if (!membership) throw new Error("Pi Agent Swarm is not connected");
     membership.rollbackLaunch = undefined;
     const usage = this.recycling && options.mode === "reply" ? ctx.getContextUsage() : undefined;
+    const headerModel = this.currentModelRef(ctx);
+    const headerState = options.taskStatus === "completed" ? "completed" : (this.recycling?.state ?? "working");
     const metricPrefix =
       this.recycling && options.mode === "reply"
-        ? `[Swarm lineage ${this.recycling.launch.lineageId} generation ${this.recycling.launch.generation}; model ${ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "unknown"}; context ${usage?.percent ?? "unknown"}%${usage ? ` (${usage.tokens ?? "unknown"}/${usage.contextWindow} tokens)` : ""}; taskProfile ${this.recycling.launch.policy.taskProfile}; state ${this.recycling.state}; updatedAt ${new Date().toISOString()}]\n`
+        ? `[Swarm lineage ${this.recycling.launch.lineageId} generation ${this.recycling.launch.generation}; model ${headerModel}; context ${usage?.percent ?? "unknown"}%${usage ? ` (${usage.tokens ?? "unknown"}/${usage.contextWindow} tokens)` : ""}; taskProfile ${this.recycling.launch.policy.taskProfile}; state ${headerState}; updatedAt ${new Date().toISOString()}]\n`
         : "";
     if (Buffer.byteLength(`${metricPrefix}${options.text}`) > MAX_MESSAGE_BYTES) {
       throw new Error("Pi Agent Swarm message is too large");
@@ -2907,21 +3156,22 @@ export class SwarmController {
       throw staleError();
     }
     if (acknowledgement.accepted) {
+      this.clearPendingKickoffsForSession(targetSessionId);
       const childMeta = this.childRecords.get(targetSessionId);
       if (childMeta?.leases?.length) {
         await this.resourceLeases.releaseMany(childMeta.leases).catch(() => undefined);
         childMeta.leases = [];
       }
+      const pendingMeta = childMeta ? this.pendingReviewTasks.get(childMeta.taskId) : undefined;
       if (
         childMeta?.role === "implementer" &&
-        this.effectiveReviewPolicy(ctx.cwd) === "required" &&
+        (pendingMeta?.recommendedReviewerProfile || this.effectiveReviewPolicy(ctx.cwd) === "required") &&
         !this.verdictStore.hasPassingVerdict(childMeta.taskId)
       ) {
-        this.notify(
-          ctx,
-          `[Swarm Governance] Shutting down implementer for task "${childMeta.taskId}" before any independent reviewer "pass" verdict was recorded.`,
-          "warning",
-        );
+        const warningText = pendingMeta?.recommendedReviewerProfile
+          ? `[Swarm Governance] Shutting down implementer for ${pendingMeta.implementerProfile} task "${childMeta.taskId}" before final-draft QC (role="reviewer", profile="${pendingMeta.recommendedReviewerProfile}") passed.`
+          : `[Swarm Governance] Shutting down implementer for task "${childMeta.taskId}" before any independent reviewer "pass" verdict was recorded.`;
+        this.notify(ctx, warningText, "warning");
       }
     }
     return { message, acknowledgement };
@@ -2989,6 +3239,8 @@ export class SwarmController {
         ? formatReviewerTaskEnvelope(rawTask, {
             contextFiles: validatedContextFiles,
             readableDirs: validatedReadableDirs,
+            allowVerificationCli: resolvedProfile.allowVerificationCli,
+            profileId: resolvedProfile.id,
           })
         : `${formatContextPrefix({ contextFiles: validatedContextFiles, readableDirs: validatedReadableDirs })}${rawTask}`
       : undefined;
@@ -3225,6 +3477,7 @@ export class SwarmController {
         // Register before sending so a fast worker reply can match during the
         // acknowledgement wait; remove it again if the kickoff never goes out.
         this.pendingKickoffIds.add(kickoff.id);
+        this.pendingKickoffOwners.set(kickoff.id, child.sessionId);
         try {
           const acknowledgement = await membership.transport.send(child.sessionId, kickoff, operationSignal, {
             kickoffCapability,
@@ -3252,6 +3505,7 @@ export class SwarmController {
           });
         } catch (error) {
           this.pendingKickoffIds.delete(kickoff.id);
+          this.pendingKickoffOwners.delete(kickoff.id);
           throw error;
         }
       }
@@ -3450,6 +3704,15 @@ export class SwarmController {
             throw new Error("The leader is restoring; retry this reply after restoration completes.");
           }
           if (!activeContext) throw new Error("The leader has no active context; the message was not accepted.");
+          if (
+            message.mode === "notify" &&
+            !message.kind &&
+            this.leadSessionId !== activeContext.sessionManager.getSessionId() &&
+            !this.isMessageFromLead(message)
+          ) {
+            await this.refreshLead();
+            if (deliverySignal?.aborted || !this.isCurrent(owner, ownerGeneration)) throw staleError();
+          }
           await this.noteIncomingWork(message);
           this.receiveMessage(message);
         }
@@ -3751,8 +4014,9 @@ export class SwarmController {
       message.kind === "steer"
         ? `Pi Agent Swarm: user steered ${sender} (${message.fromSessionId}):`
         : `Pi Agent Swarm ${message.mode} from ${sender} (${message.fromSessionId}).`;
+    const isLeaderNotify = this.isLeaderNotifyForWorker(message);
     const replyGuidance =
-      message.mode === "request" || message.mode === "kickoff"
+      message.mode === "request" || message.mode === "kickoff" || isLeaderNotify
         ? `\n\nReply through session_bus action reply to session ${message.fromSessionId} with replyTo ${message.id}.`
         : "";
     const content = [
@@ -3766,16 +4030,18 @@ export class SwarmController {
     // Resolve even during deferred replay: deleting a pending kickoff is state reconciliation,
     // independent of whether this particular delivery is allowed to wake the model.
     // Single-engine binding: external runtime workers (e.g., agy) handle kickoff/request turns
-    // via `pi-agent-swarm:external-runtime:v1` and NEVER trigger a Pi native LLM turn.
+    // and leader-originated notify messages via `pi-agent-swarm:external-runtime:v1` and NEVER
+    // trigger a Pi native LLM turn.
     if (
       this.sessionRuntime === "agy" &&
-      (message.mode === "kickoff" || message.mode === "request") &&
+      (message.mode === "kickoff" || message.mode === "request" || isLeaderNotify) &&
       allowTrigger &&
       this.activeContext
     ) {
       const workerCtx = this.activeContext;
       const owner = workerCtx.sessionManager;
       const ownerGeneration = this.generation;
+      this.lastExternalWorkerMessageId = message.id;
       this.pi.sendMessage(
         {
           customType: SWARM_MESSAGE_TYPE,
@@ -3785,7 +4051,7 @@ export class SwarmController {
         },
         { deliverAs: "followUp", triggerTurn: false },
       );
-      void this.track(this.executeExternalWorkerTurn(workerCtx, message, owner, ownerGeneration));
+      this.enqueueExternalWorkerTurn(workerCtx, message, owner, ownerGeneration);
       return false;
     }
     const shouldTrigger = resolvedTrigger ?? this.resolveTriggerTurn(message);
@@ -3835,7 +4101,44 @@ export class SwarmController {
               score: parsedVerdict.score,
             });
             if (parsedVerdict.verdict === "pass") {
-              this.pendingReviewTasks.delete(replyTaskId);
+              const exactPending = this.pendingReviewTasks.get(replyTaskId);
+              if (exactPending) {
+                if (
+                  exactPending.recommendedReviewerProfile &&
+                  exactPending.recommendedReviewerProfile !== replyProfile
+                ) {
+                  governanceSuffix = formatQcProfileMismatchNotice({
+                    taskId: replyTaskId,
+                    reviewerProfile: replyProfile,
+                    requiredQcProfile: exactPending.recommendedReviewerProfile,
+                  });
+                } else {
+                  this.pendingReviewTasks.delete(replyTaskId);
+                }
+              } else {
+                // Separate reviewer spawns carry their own launchId/taskId: clear pending tasks
+                // whose required dedicated QC profile matches this reviewer's profile, and clear
+                // ordinary non-dedicated implementer tasks accepted by an independent reviewer.
+                let clearedAny = false;
+                for (const [pendingTaskId, info] of [...this.pendingReviewTasks.entries()]) {
+                  if (info.recommendedReviewerProfile === replyProfile || !info.recommendedReviewerProfile) {
+                    this.pendingReviewTasks.delete(pendingTaskId);
+                    clearedAny = true;
+                  }
+                }
+                if (!clearedAny) {
+                  const mismatchedDedicated = [...this.pendingReviewTasks.entries()].find(
+                    ([, info]) => info.recommendedReviewerProfile && info.recommendedReviewerProfile !== replyProfile,
+                  );
+                  if (mismatchedDedicated?.[1].recommendedReviewerProfile) {
+                    governanceSuffix = formatQcProfileMismatchNotice({
+                      taskId: mismatchedDedicated[0],
+                      reviewerProfile: replyProfile,
+                      requiredQcProfile: mismatchedDedicated[1].recommendedReviewerProfile,
+                    });
+                  }
+                }
+              }
             } else if (parsedVerdict.verdict === "fail") {
               const consecutiveFails = this.verdictStore.consecutiveFailsForTask(replyTaskId);
               if (consecutiveFails >= MAX_CONSECUTIVE_REVIEWER_FAILS) {
@@ -3854,31 +4157,56 @@ export class SwarmController {
                   consecutiveFails,
                   blockingIssues: parsedVerdict.blocking_issues,
                 });
+              } else {
+                const qcTarget = resolveQcTargetProfile(replyProfile, this.loadCurrentProfileCatalog());
+                if (qcTarget) {
+                  governanceSuffix = formatQcRevisionGuidance({
+                    taskId: replyTaskId,
+                    qcProfile: replyProfile,
+                    designProfile: qcTarget,
+                    blockingIssues: parsedVerdict.blocking_issues,
+                  });
+                }
               }
             }
           } catch {
             // Preserve immutable existing verdict on duplicate delivery.
           }
+        } else {
+          const signalMatch = /\[SWARM_SIGNAL:[^\]]+\]/u.exec(message.text);
+          governanceSuffix = formatReviewerMissingVerdictNotice({
+            reviewerName: sender,
+            taskId: replyTaskId,
+            ...(signalMatch ? { interruptedSignal: signalMatch[0] } : {}),
+          });
         }
       } else if (childRecord?.role === "implementer") {
         if (!this.verdictStore.hasPassingVerdict(replyTaskId)) {
+          const profileCatalog = this.loadCurrentProfileCatalog();
+          const companionQcProfile = resolveCompanionReviewerProfile(replyProfile, profileCatalog);
           this.pendingReviewTasks.set(replyTaskId, {
             implementerSessionId: message.fromSessionId,
             implementerName: sender,
             implementerModel: replyModel,
+            implementerProfile: replyProfile,
+            ...(companionQcProfile ? { recommendedReviewerProfile: companionQcProfile } : {}),
           });
           const reviewPolicy = this.effectiveReviewPolicy(this.activeContext.cwd);
-          if (reviewPolicy === "suggest" || reviewPolicy === "required") {
+          const effectiveTaskReviewPolicy =
+            reviewPolicy === "off" ? "off" : companionQcProfile ? "required" : reviewPolicy;
+          if (effectiveTaskReviewPolicy === "suggest" || effectiveTaskReviewPolicy === "required") {
             const catalog = buildModelCatalog(this.activeContext, this.externalRuntimes, this.quotaSeenByModel);
             const suggestedReviewerModels = suggestCrossFamilyReviewerModels(
               replyModel,
               catalog.entries.map((entry) => ({ ref: entry.modelRef, sawQuota: entry.sawQuota })),
             );
             governanceSuffix = formatReviewGovernanceReminder({
-              policy: reviewPolicy,
+              policy: effectiveTaskReviewPolicy,
               taskId: replyTaskId,
               implementerName: sender,
               implementerModel: replyModel,
+              implementerProfile: replyProfile,
+              ...(companionQcProfile ? { recommendedReviewerProfile: companionQcProfile } : {}),
               suggestedReviewerModels,
             });
           }
@@ -3902,10 +4230,18 @@ export class SwarmController {
     const deliveredContent = `${content}${replyGuidance}${governanceSuffix}`;
     const wantsTrigger = allowTrigger && shouldTrigger && !this.leaderRuntime.shouldDeferFollowUp();
     const activeCtx = this.activeContext;
-    if (wantsTrigger && activeCtx && this.isExternalDirectLeadActive(activeCtx) && this.activeDirectRuntime) {
+    const wantsExternalDirectDelivery =
+      allowTrigger && !this.leaderRuntime.shouldDeferFollowUp() && (shouldTrigger || message.mode === "reply");
+    if (
+      wantsExternalDirectDelivery &&
+      activeCtx &&
+      this.isExternalDirectLeadActive(activeCtx) &&
+      this.activeDirectRuntime
+    ) {
       // M0 single-brain routing: when an external direct runtime (e.g. /agy on) owns the lead
       // loop, record the swarm message for visibility without waking the underlying Pi native model,
-      // and deliver the prompt directly to the active external runtime queue.
+      // and deliver the prompt directly to the active external runtime queue. Every worker reply is
+      // forwarded immediately so early exits are never swallowed behind another pending kickoff.
       this.pi.sendMessage(
         {
           customType: SWARM_MESSAGE_TYPE,
@@ -3942,6 +4278,104 @@ export class SwarmController {
     return shouldTrigger;
   }
 
+  private isMessageFromLead(message: SwarmMessage): boolean {
+    return (
+      (this.leadSessionId !== undefined && message.fromSessionId === this.leadSessionId) ||
+      (this.parentSessionId !== undefined && message.fromSessionId === this.parentSessionId)
+    );
+  }
+
+  private isLeaderNotifyForWorker(message: SwarmMessage): boolean {
+    if (message.mode !== "notify" || message.kind) return false;
+    const selfSessionId = this.activeContext?.sessionManager.getSessionId();
+    if (!selfSessionId || message.fromSessionId === selfSessionId) return false;
+    if (this.leadSessionId === selfSessionId) return false;
+    return this.isMessageFromLead(message);
+  }
+
+  private clearPendingKickoffsForSession(sessionId: string): void {
+    for (const [kickoffId, ownerSessionId] of [...this.pendingKickoffOwners.entries()]) {
+      if (ownerSessionId === sessionId) {
+        this.pendingKickoffOwners.delete(kickoffId);
+        this.pendingKickoffIds.delete(kickoffId);
+      }
+    }
+  }
+
+  private pruneDeadPendingKickoffs(livePeerSessionIds: ReadonlySet<string>): void {
+    for (const [kickoffId, ownerSessionId] of [...this.pendingKickoffOwners.entries()]) {
+      if (!livePeerSessionIds.has(ownerSessionId)) {
+        this.pendingKickoffOwners.delete(kickoffId);
+        this.pendingKickoffIds.delete(kickoffId);
+      }
+    }
+    // If no other peers are alive in the group, any unowned kickoff IDs inherited from a
+    // previous leader generation can never receive a reply; prune them cleanly.
+    if (livePeerSessionIds.size === 0) {
+      this.pendingKickoffIds.clear();
+      this.pendingKickoffOwners.clear();
+    }
+  }
+
+  private enqueueExternalWorkerTurn(
+    ctx: ExtensionContext,
+    message: SwarmMessage,
+    owner: object,
+    ownerGeneration: number,
+  ): void {
+    const run = async (): Promise<void> => {
+      if (!this.isCurrent(owner, ownerGeneration) || this.controller.signal.aborted) return;
+      await this.executeExternalWorkerTurn(ctx, message, owner, ownerGeneration);
+    };
+    const next = this.externalWorkerTurnQueue.then(run, run);
+    this.externalWorkerTurnQueue = next.catch(() => undefined);
+    void this.track(next);
+  }
+
+  private async relayExternalWorkerInputResult(
+    ctx: ExtensionContext,
+    result: ExternalWorkerInputResult,
+    owner: object,
+    ownerGeneration: number,
+  ): Promise<void> {
+    if (!this.isCurrent(owner, ownerGeneration) || !this.membership) return;
+    await this.refreshLead().catch(() => undefined);
+    if (!this.isCurrent(owner, ownerGeneration) || !this.membership) return;
+    const targetSessionId = this.leadSessionId ?? this.parentSessionId;
+    if (!targetSessionId || targetSessionId === ctx.sessionManager.getSessionId()) return;
+    const replyLines: string[] = [];
+    const interrupted =
+      !result.sawQuota &&
+      (!result.ok ||
+        result.stopReason === "cancelled" ||
+        result.stopReason === "permission_denied" ||
+        Boolean(result.error));
+    if (result.sawQuota) {
+      replyLines.push("[SWARM_SIGNAL:QUOTA_EXHAUSTED]");
+    } else if (interrupted) {
+      replyLines.push(`[SWARM_SIGNAL:WORKER_TURN_INTERRUPTED stopReason=${result.stopReason}]`);
+    }
+    if (result.text.trim()) {
+      replyLines.push(result.text.trim());
+    }
+    if (result.error) {
+      replyLines.push(`Error: ${result.error}`);
+    }
+    const replyText = replyLines.join("\n\n");
+    if (!replyText) return;
+    await this.send(
+      ctx,
+      {
+        targetSessionId,
+        text: replyText,
+        mode: "reply",
+        ...(this.lastExternalWorkerMessageId ? { replyTo: this.lastExternalWorkerMessageId } : {}),
+        taskStatus: result.ok && !result.sawQuota && !result.error ? "completed" : "working",
+      },
+      this.controller.signal,
+    ).catch(() => undefined);
+  }
+
   private async executeExternalWorkerTurn(
     ctx: ExtensionContext,
     message: SwarmMessage,
@@ -3964,6 +4398,12 @@ export class SwarmController {
         this.controller.signal,
       );
       if (!this.isCurrent(owner, ownerGeneration)) return;
+      const interrupted =
+        !result.sawQuota &&
+        (!result.ok ||
+          result.stopReason === "cancelled" ||
+          result.stopReason === "permission_denied" ||
+          Boolean(result.error));
       if (result.sawQuota) {
         this.noteModelQuota(modelRef);
         this.recordLedger(ctx.cwd, {
@@ -3974,6 +4414,23 @@ export class SwarmController {
           engine: "agy",
           model: modelRef,
           error_class: "quota_exhausted",
+          retryable: true,
+          ...(result.usage ? { usage: result.usage } : {}),
+        });
+      } else if (interrupted) {
+        this.recordLedger(ctx.cwd, {
+          event: "run_failed",
+          task_id: taskId,
+          role: workerRole,
+          profile: this.sessionProfile,
+          engine: "agy",
+          model: modelRef,
+          error_class:
+            result.stopReason === "permission_denied"
+              ? "permission_denied"
+              : result.stopReason === "cancelled"
+                ? "cancelled"
+                : "external_turn_error",
           retryable: true,
           ...(result.usage ? { usage: result.usage } : {}),
         });
@@ -4024,6 +4481,8 @@ export class SwarmController {
       const replyLines: string[] = [];
       if (result.sawQuota) {
         replyLines.push("[SWARM_SIGNAL:QUOTA_EXHAUSTED]");
+      } else if (interrupted) {
+        replyLines.push(`[SWARM_SIGNAL:WORKER_TURN_INTERRUPTED stopReason=${result.stopReason}]`);
       }
       if (result.text.trim()) {
         replyLines.push(result.text.trim());
@@ -4072,10 +4531,12 @@ export class SwarmController {
 
   private resolveTriggerTurn(message: SwarmMessage): boolean {
     if (message.mode === "request" || message.mode === "kickoff") return true;
+    if (this.isLeaderNotifyForWorker(message)) return true;
     if (message.mode !== "reply" || !message.replyTo) return false;
     // A reply to a pending kickoff is a completion report: it enters the context
     // now but only wakes the leader once every outstanding kickoff has reported.
     if (this.pendingKickoffIds.delete(message.replyTo)) {
+      this.pendingKickoffOwners.delete(message.replyTo);
       return this.pendingKickoffIds.size === 0;
     }
     // Any other reply (request or notify) is an answer and wakes the peer.
@@ -4203,6 +4664,7 @@ export class SwarmController {
       // Leaving a group drops any outstanding kickoff confluence so a stale,
       // never-answered kickoff cannot suppress a later group's wake-up.
       this.pendingKickoffIds.clear();
+      this.pendingKickoffOwners.clear();
       try {
         await membership?.transport.stop();
       } finally {

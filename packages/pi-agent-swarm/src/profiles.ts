@@ -10,6 +10,7 @@ export type ProfileOrchestrationMode = "standard" | "macro-opaque";
 
 export const WORKER_ROLES = ["implementer", "researcher", "reviewer"] as const;
 export const READONLY_EXCLUDED_TOOLS = ["edit", "write", "bash"] as const;
+export const READONLY_VERIFIER_EXCLUDED_TOOLS = ["edit", "write"] as const;
 
 export function isWorkerRole(role: SwarmRole): role is WorkerRole {
   return role === "implementer" || role === "researcher" || role === "reviewer";
@@ -28,6 +29,7 @@ const ALLOWED_TOP_LEVEL_KEYS = new Set([
   "skills",
   "appendSystemPrompt",
   "defaultModel",
+  "reviewerProfile",
   "readonlyOverlay",
   "resources",
   "cliEnvVariants",
@@ -59,6 +61,7 @@ export interface ProfileResourceSpec {
 
 export interface ProfileReadonlyOverlay {
   denyAsReviewer?: boolean;
+  allowBash?: boolean;
   noDefaultSkills?: boolean;
   mcpProfiles?: string[];
   extraExtensions?: string[];
@@ -84,8 +87,14 @@ export interface SwarmProfileDocument {
   skills: string[];
   appendSystemPrompt: string | null;
   defaultModel: string | null;
+  reviewerProfile: string | null;
   readonlyOverlay: ProfileReadonlyOverlay | null;
   resources: ProfileResourceSpec[];
+}
+
+export interface ProfileDesignQcPair {
+  designProfileId: string;
+  qcProfileId: string;
 }
 
 export interface ResolvedWorkerProfile {
@@ -95,6 +104,9 @@ export interface ResolvedWorkerProfile {
   budgetTier: ProfileBudgetTier;
   orchestration: ProfileOrchestrationMode;
   writable: boolean;
+  allowVerificationCli: boolean;
+  excludedTools: readonly string[];
+  reviewerProfile: string | null;
   noDefaultSkills: boolean;
   mcpProfiles: string[];
   mcpExtensionPaths: string[];
@@ -134,6 +146,7 @@ export const BUILTIN_DEFAULT_PROFILE: Readonly<SwarmProfileDocument> = Object.fr
   skills: [],
   appendSystemPrompt: null,
   defaultModel: null,
+  reviewerProfile: null,
   readonlyOverlay: {
     mcpProfiles: [],
     extraExtensions: [],
@@ -219,6 +232,18 @@ export function validateProfileDocument(raw: unknown, expectedId?: string): Swar
     defaultModel = raw.defaultModel.trim();
   }
 
+  let reviewerProfile: string | null = null;
+  if (raw.reviewerProfile !== undefined && raw.reviewerProfile !== null) {
+    if (typeof raw.reviewerProfile !== "string" || !PROFILE_ID_RE.test(raw.reviewerProfile.trim())) {
+      throw new Error(`Profile "${raw.id}" reviewerProfile must be a valid profile id or null`);
+    }
+    const trimmedReviewer = raw.reviewerProfile.trim();
+    if (trimmedReviewer === raw.id) {
+      throw new Error(`Profile "${raw.id}" reviewerProfile cannot reference itself`);
+    }
+    reviewerProfile = trimmedReviewer;
+  }
+
   const detect = normalizeDetect(raw.detect);
   const readonlyOverlay = normalizeReadonlyOverlay(raw.readonlyOverlay);
   const resources = normalizeResources(raw.resources);
@@ -236,6 +261,7 @@ export function validateProfileDocument(raw: unknown, expectedId?: string): Swar
     skills,
     appendSystemPrompt,
     defaultModel,
+    reviewerProfile,
     readonlyOverlay,
     resources,
   };
@@ -303,6 +329,71 @@ export function loadProfileCatalog(options: LoadProfileCatalogOptions = {}): Pro
   return { profilesDir, profiles, warnings };
 }
 
+export function resolveCompanionReviewerProfile(profileId: string, catalog: ProfileCatalog): string | undefined {
+  const normalized = profileId.trim();
+  if (!normalized || normalized === "default") return undefined;
+  const doc = catalog.profiles.get(normalized);
+  if (!doc) return undefined;
+  if (doc.reviewerProfile && doc.reviewerProfile !== doc.id && catalog.profiles.has(doc.reviewerProfile)) {
+    return doc.reviewerProfile;
+  }
+  const conventionId = `${doc.id}_qc`;
+  if (conventionId !== doc.id && catalog.profiles.has(conventionId)) {
+    return conventionId;
+  }
+  return undefined;
+}
+
+export function listDesignQcPairs(catalog: ProfileCatalog): ProfileDesignQcPair[] {
+  const pairs: ProfileDesignQcPair[] = [];
+  for (const id of [...catalog.profiles.keys()].sort()) {
+    if (id === "default") continue;
+    const qcProfileId = resolveCompanionReviewerProfile(id, catalog);
+    if (qcProfileId) {
+      pairs.push({ designProfileId: id, qcProfileId });
+    }
+  }
+  return pairs;
+}
+
+export function resolveQcTargetProfile(profileId: string, catalog: ProfileCatalog): string | undefined {
+  const normalized = profileId.trim();
+  if (!normalized || normalized === "default") return undefined;
+  for (const pair of listDesignQcPairs(catalog)) {
+    if (pair.qcProfileId === normalized) {
+      return pair.designProfileId;
+    }
+  }
+  return undefined;
+}
+
+export function isDedicatedQcProfile(doc: SwarmProfileDocument, catalog: ProfileCatalog): boolean {
+  if (doc.readonlyOverlay?.denyAsReviewer) return false;
+  if (!resolveQcTargetProfile(doc.id, catalog)) return false;
+  return doc.mcpProfiles.length === 0 && doc.resources.length === 0;
+}
+
+export function resolveReadOnlyExcludedTools(
+  profileIdInput: string | undefined,
+  options: LoadProfileCatalogOptions = {},
+): readonly string[] {
+  const profileId = profileIdInput?.trim() || "default";
+  if (profileId === "default" || !PROFILE_ID_RE.test(profileId)) {
+    return READONLY_EXCLUDED_TOOLS;
+  }
+  try {
+    const catalog = loadProfileCatalog(options);
+    const doc = catalog.profiles.get(profileId);
+    if (!doc) return READONLY_EXCLUDED_TOOLS;
+    const overlay = doc.readonlyOverlay;
+    const allowVerificationCli =
+      overlay?.allowBash === true || (overlay?.allowBash !== false && isDedicatedQcProfile(doc, catalog));
+    return allowVerificationCli ? READONLY_VERIFIER_EXCLUDED_TOOLS : READONLY_EXCLUDED_TOOLS;
+  } catch {
+    return READONLY_EXCLUDED_TOOLS;
+  }
+}
+
 export function resolveWorkerProfile(
   profileIdInput: string | undefined,
   role: WorkerRole,
@@ -327,6 +418,13 @@ export function resolveWorkerProfile(
   const mcpProfilesDir = options.mcpProfilesDir ?? defaultMcpProfilesDirectory();
 
   const overlay = readOnly ? doc.readonlyOverlay : null;
+  const allowVerificationCli =
+    readOnly && (overlay?.allowBash === true || (overlay?.allowBash !== false && isDedicatedQcProfile(doc, catalog)));
+  const excludedTools: readonly string[] = !readOnly
+    ? []
+    : allowVerificationCli
+      ? READONLY_VERIFIER_EXCLUDED_TOOLS
+      : READONLY_EXCLUDED_TOOLS;
   const noDefaultSkills = overlay?.noDefaultSkills ?? doc.noDefaultSkills;
   const mcpProfiles = readOnly ? [...(overlay?.mcpProfiles ?? [])] : [...doc.mcpProfiles];
   const rawExtensions = readOnly ? [...(overlay?.extraExtensions ?? [])] : [...doc.extraExtensions];
@@ -368,7 +466,7 @@ export function resolveWorkerProfile(
 
   const piArgs: string[] = [];
   if (readOnly) {
-    piArgs.push("--exclude-tools", READONLY_EXCLUDED_TOOLS.join(","));
+    piArgs.push("--exclude-tools", excludedTools.join(","));
   }
   if (role === "reviewer") {
     piArgs.push("--no-session");
@@ -393,6 +491,9 @@ export function resolveWorkerProfile(
     budgetTier: doc.budgetTier,
     orchestration: doc.orchestration,
     writable: !readOnly,
+    allowVerificationCli,
+    excludedTools,
+    reviewerProfile: resolveCompanionReviewerProfile(doc.id, catalog) ?? null,
     noDefaultSkills,
     mcpProfiles,
     mcpExtensionPaths,
@@ -413,11 +514,106 @@ export function formatProfileCatalogSummary(catalog: ProfileCatalog): string {
     if (doc.budgetTier === "heavy") tags.push("heavy-budget");
     if (doc.orchestration === "macro-opaque") tags.push("macro-opaque");
     if (doc.readonlyOverlay?.denyAsReviewer) tags.push("no-reviewer");
+    const companionQc = resolveCompanionReviewerProfile(doc.id, catalog);
+    if (companionQc) tags.push(`qc=${companionQc}`);
+    const qcTarget = resolveQcTargetProfile(doc.id, catalog);
+    if (qcTarget) tags.push(`qc-for=${qcTarget}`);
     if (doc.resources.length > 0) {
       tags.push(`locks=${doc.resources.map((r) => r.id).join(",")}`);
     }
     const suffix = tags.length > 0 ? ` [${tags.join("; ")}]` : "";
     lines.push(`- ${doc.id}: ${doc.summary}${suffix}`);
+  }
+  return lines.join("\n");
+}
+
+const MAX_VERTICAL_HINT_PROFILES = 16;
+const MAX_VERTICAL_HINT_BYTES = 4_096;
+
+export interface FormatVerticalCapabilitiesHintOptions {
+  activeProfile?: string;
+}
+
+/**
+ * Formats a concise, deterministic list of non-default capability profiles available in this
+ * environment for LEADER sessions. Returns `undefined` when no non-default delegatable profiles
+ * exist so environments without vertical profiles stay completely silent.
+ */
+export function formatVerticalCapabilitiesHint(
+  catalog: ProfileCatalog,
+  projectHints: readonly { profileId: string; reasons: string[] }[] = [],
+  options: FormatVerticalCapabilitiesHintOptions = {},
+): string | undefined {
+  const activeProfile = options.activeProfile?.trim();
+  const candidates = [...catalog.profiles.values()]
+    .filter((doc) => doc.id !== "default" && doc.id !== activeProfile)
+    .sort((a, b) => a.id.localeCompare(b.id));
+
+  if (candidates.length === 0) return undefined;
+
+  const headerLines = [
+    "Available worker capability profiles (identical to default workers except they load extra domain MCPs/skills; as LEADER, autonomously select the matching profile whenever a subtask requires capabilities not loaded in the current session):",
+  ];
+  if (activeProfile && activeProfile !== "default") {
+    headerLines.push(
+      `Current session already runs with profile "${activeProfile}" (excluded below to avoid redundant nesting).`,
+    );
+  }
+
+  const bodyLines: string[] = [];
+  for (const doc of candidates.slice(0, MAX_VERTICAL_HINT_PROFILES)) {
+    const capabilities: string[] = [];
+    if (doc.mcpProfiles.length > 0) {
+      capabilities.push(`mcp: ${doc.mcpProfiles.join(", ")}`);
+    }
+    if (doc.skills.length > 0) {
+      capabilities.push(`+${doc.skills.length} skill${doc.skills.length === 1 ? "" : "s"}`);
+    }
+    if (doc.extraExtensions.length > 0) {
+      capabilities.push(`+${doc.extraExtensions.length} ext`);
+    }
+    const companionQc = resolveCompanionReviewerProfile(doc.id, catalog);
+    if (companionQc) {
+      capabilities.push(`design -> QC: ${companionQc}`);
+    }
+    const qcTarget = resolveQcTargetProfile(doc.id, catalog);
+    if (qcTarget) {
+      capabilities.push(`read-only QC gate for ${qcTarget}`);
+    }
+    const capSuffix = capabilities.length > 0 ? ` [${capabilities.join("; ")}]` : "";
+    const line = `- ${doc.id}${capSuffix}: ${doc.summary}`;
+    const tentative = [...headerLines, ...bodyLines, line].join("\n");
+    if (Buffer.byteLength(tentative, "utf8") > MAX_VERTICAL_HINT_BYTES) break;
+    bodyLines.push(line);
+  }
+  if (bodyLines.length === 0) return undefined;
+
+  const lines = [...headerLines, ...bodyLines];
+  const candidateIds = new Set(candidates.map((doc) => doc.id));
+  const relevantPairs = listDesignQcPairs(catalog).filter(
+    (pair) => candidateIds.has(pair.designProfileId) || candidateIds.has(pair.qcProfileId),
+  );
+  if (relevantPairs.length > 0) {
+    const pairingLines = ["Design / QC profile workflow:"];
+    for (const pair of relevantPairs) {
+      pairingLines.push(
+        `- Use profile="${pair.designProfileId}" (role="implementer") for design/implementation/modifications, and profile="${pair.qcProfileId}" (role="reviewer") for read-only inspection, verification, and release gating (do not spawn writable "${pair.designProfileId}" for inspection-only tasks).`,
+        `- Final-draft QC gate (${pair.designProfileId} -> ${pair.qcProfileId}): before accepting or delivering a final "${pair.designProfileId}" deliverable, ALWAYS spawn an independent read-only reviewer with role="reviewer" and profile="${pair.qcProfileId}" (preferring a different model family than the designer) to obtain an immutable pass/fail JSON verdict; if it fails/blocks, route fixes back to role="implementer" with profile="${pair.designProfileId}" and re-verify with profile="${pair.qcProfileId}".`,
+      );
+    }
+    if (Buffer.byteLength([...lines, ...pairingLines].join("\n"), "utf8") <= MAX_VERTICAL_HINT_BYTES) {
+      lines.push(...pairingLines);
+    }
+  }
+
+  const filteredHints = projectHints
+    .filter((h) => h.profileId !== "default" && h.profileId !== activeProfile)
+    .slice(0, 3);
+  if (filteredHints.length > 0) {
+    const hintLine = `Detected project hints in cwd: ${filteredHints.map((h) => `${h.profileId} (${h.reasons.join(", ")})`).join("; ")}`;
+    if (Buffer.byteLength([...lines, hintLine].join("\n"), "utf8") <= MAX_VERTICAL_HINT_BYTES) {
+      lines.push(hintLine);
+    }
   }
   return lines.join("\n");
 }
@@ -512,6 +708,10 @@ function normalizeReadonlyOverlay(value: unknown): ProfileReadonlyOverlay | null
   if (value.denyAsReviewer !== undefined) {
     if (typeof value.denyAsReviewer !== "boolean") throw new Error("readonlyOverlay.denyAsReviewer must be a boolean");
     overlay.denyAsReviewer = value.denyAsReviewer;
+  }
+  if (value.allowBash !== undefined) {
+    if (typeof value.allowBash !== "boolean") throw new Error("readonlyOverlay.allowBash must be a boolean");
+    overlay.allowBash = value.allowBash;
   }
   if (value.noDefaultSkills !== undefined) {
     if (typeof value.noDefaultSkills !== "boolean")

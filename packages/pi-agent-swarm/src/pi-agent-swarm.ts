@@ -34,7 +34,7 @@ export function createPiSwarmExtension(dependencies: PiSwarmDependencies = {}): 
       await controller.sessionShutdown(event, ctx);
     });
     pi.on("before_agent_start", async (event, ctx) => {
-      return controller.leaderRuntime.beforeAgentStart(event, ctx);
+      return controller.beforeAgentStart(event, ctx);
     });
     pi.on("message_end", async (event, ctx) => {
       controller.leaderRuntime.observeMessageEnd(event, ctx);

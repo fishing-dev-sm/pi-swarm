@@ -285,7 +285,7 @@ const spawnSchema = Type.Object(
     profile: Type.Optional(
       Type.String({
         description:
-          'Optional vertical capability profile id from ~/.pi/agent/profiles/*.json (e.g. "default", "write", "pcb", "3d", "design", "re", "game"). Defaults to "default".',
+          'Optional capability profile id from ~/.pi/agent/profiles/*.json (defaults to "default"). Non-default profiles behave identically to default workers except they load extra domain MCPs/skills; as LEADER, autonomously choose the matching profile when a subtask needs capabilities not loaded in the current session, and pair design profiles with their dedicated read-only QC profile (when listed in catalog) for final-draft verification.',
         maxLength: 64,
       }),
     ),
@@ -503,12 +503,12 @@ export function registerSwarmTools(pi: ExtensionAPI, controller: SwarmToolContro
       "Create a separate Pi process in an external terminal window, wait for authenticated readiness, and optionally send its first task. This preserves the current session and follows the configured launch-confirmation policy.",
     promptSnippet: "Start a collaborating Pi session in an external terminal window",
     promptGuidelines: [
-      "Use session_spawn only when the user explicitly asks to open or start another Pi session.",
-      'Before spawning workers for a new swarm round, establish the round\'s first-principles requirement and time estimate via session_bus(action="mission", missionAction="start", firstPrinciples, acceptanceCriteria, estimatedMinutes); when the countdown expires, converge and complete promptly (completing with documented residuals/contradictions is explicitly preferred over endless iteration).',
+      'When active as LEADER (including every successor generation in a LEADER lineage, even after idle handoffs), you STRICTLY orchestrate: do NOT edit/write code or run long-running build/train/debug tasks yourself. Inspect read-only, then spawn worker sessions via session_spawn to implement changes or execute long tasks; inspect session_bus(action="catalog") and autonomously choose the matching non-default profile when a subtask needs domain capabilities not loaded in the current session.',
+      'For every new work instruction in an active LEADER lineage, establish the round\'s first-principles requirement and time estimate via session_bus(action="mission", missionAction="start", firstPrinciples, acceptanceCriteria, estimatedMinutes) before spawning workers; when the countdown expires, converge and complete promptly (completing with documented residuals/contradictions is explicitly preferred over endless iteration).',
       "Do not claim the child is ready until session_spawn returns authenticated readiness metadata.",
       "Use allowRequests only when the user wants this worker to accept follow-up tasks in the same session; it defaults to false.",
       "Use contextRecycling only with explicit user authorization for bounded automatic worker replacement; the threshold is soft and never interrupts a healthy turn.",
-      'Separate generation from verification: after substantive implementer changes (multi-file edits, core logic, reverse-engineering/hardware verification, or phase sign-off), spawn an independent read-only reviewer (role="reviewer", preferring a different model family) to obtain an immutable JSON verdict.',
+      'Separate generation from verification: every implementer deliverable MUST be verified by an independent read-only reviewer (role="reviewer", preferring a different model family) returning an immutable JSON verdict before completing the mission as "achieved". When a domain defines a dedicated read-only QC profile paired with a design profile (as shown in catalog/vertical capability hints), ALWAYS use that QC profile with role="reviewer" to verify the final draft before sign-off and route any QC failures back to the design profile.',
     ],
     parameters: spawnSchema,
     executionMode: "sequential",

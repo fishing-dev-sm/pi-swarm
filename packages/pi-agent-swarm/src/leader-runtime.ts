@@ -66,6 +66,7 @@ export interface ExternalLeaderContextSnapshot {
 export interface LeaderControlSnapshot {
   isLead: boolean;
   pendingKickoffIds: string[];
+  pendingKickoffOwners?: Record<string, string>;
   invite?: string;
   groupDirectory?: string;
   acceptsRequests: boolean;
@@ -717,6 +718,9 @@ export class LeaderRuntime {
       handoffPath: published.handoffPath,
       previousSessionFile,
       previousSessionId,
+      ...(control.pendingKickoffOwners && Object.keys(control.pendingKickoffOwners).length > 0
+        ? { pendingKickoffOwners: control.pendingKickoffOwners }
+        : {}),
       name: ctx.sessionManager.getSessionName(),
       color: control.color,
       model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
@@ -1032,7 +1036,9 @@ export class LeaderRuntime {
               if (restoreFn) {
                 try {
                   const externalKickoff = [
-                    "You are the successor leader in a fresh session. Read the leader handoff below and continue immediately.",
+                    "You are the successor Swarm LEADER in a fresh session (already activated — stay in SWARM LEADER mode for this entire lineage).",
+                    'Orchestrate only: NEVER edit/write code or run long-running build/train/debug/polling tasks directly. Whenever taking on any new work instruction (even after an idle standby handoff), you MUST first call swarm_bus(action="mission", missionAction="start", ...) to start the countdown, delegate implementation to spawned implementer worker(s) via swarm_spawn, and verify via an independent read-only reviewer before signing off.',
+                    "Read the leader handoff below and continue immediately.",
                     "",
                     handoff,
                     "",
@@ -1054,7 +1060,7 @@ export class LeaderRuntime {
             }
             try {
               const kickoff = replacedCtx.sendUserMessage(
-                `You are the successor leader. Read the injected leader handoff. Continue with this exact next action: ${nextAction}`,
+                `You are the successor Swarm LEADER (already activated — stay in SWARM LEADER mode; orchestrate only, never edit/write code or run long tasks directly, and start a mission countdown + spawn implementer & independent reviewer for any new work instruction even after idle standby). Read the injected leader handoff. Continue with this exact next action: ${nextAction}`,
                 // The handoff is model-authored data, never a command or prompt template.
                 { expandPromptTemplates: false, deliverAs: "followUp" },
               );

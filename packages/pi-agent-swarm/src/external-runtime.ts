@@ -11,6 +11,8 @@ import type { WorkerRole } from "./profiles.js";
  */
 export const EXTERNAL_RUNTIME_EVENT = "pi-agent-swarm:external-runtime:v1";
 
+export type DirectOrchestrationMode = "solo" | "leader_orchestrator";
+
 export type ExternalRuntimeEventPayload =
   | {
       type: "discover";
@@ -69,6 +71,21 @@ export type ExternalRuntimeEventPayload =
       toolCalls?: Array<{ id?: string; label: string; status: string }>;
     }
   | {
+      type: "worker_input_completed";
+      runtimeId: string;
+      sessionId: string;
+      ok: boolean;
+      text: string;
+      stopReason: string;
+      error?: string;
+      sawQuota?: boolean;
+      usage?: SwarmLedgerUsage & {
+        cachedReadTokens?: number;
+        cachedWriteTokens?: number;
+        thoughtTokens?: number;
+      };
+    }
+  | {
       type: "cancel";
       runtimeId: string;
       sessionId: string;
@@ -107,6 +124,14 @@ export type ExternalRuntimeEventPayload =
       replaceTag?: string;
     }
   | {
+      type: "direct_policy";
+      runtimeId?: string;
+      sessionId: string;
+      orchestrationMode: DirectOrchestrationMode;
+      missionActive: boolean;
+      requireMissionStart?: boolean;
+    }
+  | {
       type: "direct_restore";
       requestId: string;
       runtimeId: string;
@@ -114,6 +139,9 @@ export type ExternalRuntimeEventPayload =
       model?: string;
       thoughtLevel?: string;
       mode?: string;
+      orchestrationMode?: DirectOrchestrationMode;
+      missionActive?: boolean;
+      requireMissionStart?: boolean;
       handoffPrompt: string;
     }
   | {
@@ -178,6 +206,17 @@ export interface ExternalTurnResult {
   toolCalls: Array<{ id?: string; label: string; status: string }>;
 }
 
+export interface ExternalWorkerInputResult {
+  runtimeId: string;
+  sessionId: string;
+  ok: boolean;
+  text: string;
+  stopReason: string;
+  error?: string;
+  sawQuota: boolean;
+  usage?: SwarmLedgerUsage;
+}
+
 interface PendingWaiter<T> {
   resolve: (value: T) => void;
   reject: (error: Error) => void;
@@ -196,6 +235,7 @@ export class ExternalRuntimeHost {
       onSnapshot: (snapshot: ExternalRuntimeSnapshot) => void;
       onDirectState?: (state: ExternalDirectState) => void;
       onContextUsage?: (report: ExternalContextUsageReport) => void;
+      onWorkerInputCompleted?: (result: ExternalWorkerInputResult) => void;
       now: () => number;
       randomId: (prefix: string) => string;
     },
@@ -391,6 +431,23 @@ export class ExternalRuntimeHost {
     });
   }
 
+  publishDirectPolicy(params: {
+    runtimeId?: string;
+    sessionId: string;
+    orchestrationMode: DirectOrchestrationMode;
+    missionActive: boolean;
+    requireMissionStart?: boolean;
+  }): void {
+    this.emit({
+      type: "direct_policy",
+      ...(params.runtimeId ? { runtimeId: params.runtimeId } : {}),
+      sessionId: params.sessionId,
+      orchestrationMode: params.orchestrationMode,
+      missionActive: params.missionActive,
+      ...(params.requireMissionStart !== undefined ? { requireMissionStart: params.requireMissionStart } : {}),
+    });
+  }
+
   restoreDirect(
     params: {
       runtimeId: string;
@@ -398,6 +455,9 @@ export class ExternalRuntimeHost {
       model?: string;
       thoughtLevel?: string;
       mode?: string;
+      orchestrationMode?: DirectOrchestrationMode;
+      missionActive?: boolean;
+      requireMissionStart?: boolean;
       handoffPrompt: string;
       timeoutMs?: number;
     },
@@ -437,6 +497,9 @@ export class ExternalRuntimeHost {
         ...(params.model ? { model: params.model } : {}),
         ...(params.thoughtLevel ? { thoughtLevel: params.thoughtLevel } : {}),
         ...(params.mode ? { mode: params.mode } : {}),
+        ...(params.orchestrationMode ? { orchestrationMode: params.orchestrationMode } : {}),
+        ...(params.missionActive !== undefined ? { missionActive: params.missionActive } : {}),
+        ...(params.requireMissionStart !== undefined ? { requireMissionStart: params.requireMissionStart } : {}),
         handoffPrompt: params.handoffPrompt,
       });
     });
@@ -603,6 +666,32 @@ export class ExternalRuntimeHost {
         sawQuota: msg.sawQuota === true,
         ...(usage ? { usage } : {}),
         toolCalls,
+      });
+      return;
+    }
+
+    if (type === "worker_input_completed" && typeof msg.runtimeId === "string" && typeof msg.sessionId === "string") {
+      const rawUsage =
+        msg.usage && typeof msg.usage === "object" && !Array.isArray(msg.usage)
+          ? (msg.usage as Record<string, unknown>)
+          : undefined;
+      const usage: SwarmLedgerUsage | undefined = rawUsage
+        ? {
+            ...(typeof rawUsage.inputTokens === "number" ? { inputTokens: rawUsage.inputTokens } : {}),
+            ...(typeof rawUsage.outputTokens === "number" ? { outputTokens: rawUsage.outputTokens } : {}),
+            ...(typeof rawUsage.totalTokens === "number" ? { totalTokens: rawUsage.totalTokens } : {}),
+            ...(typeof rawUsage.costUsd === "number" ? { costUsd: rawUsage.costUsd } : {}),
+          }
+        : undefined;
+      this.handlers.onWorkerInputCompleted?.({
+        runtimeId: msg.runtimeId,
+        sessionId: msg.sessionId,
+        ok: msg.ok === true,
+        text: typeof msg.text === "string" ? msg.text : "",
+        stopReason: typeof msg.stopReason === "string" ? msg.stopReason : "end_turn",
+        ...(typeof msg.error === "string" ? { error: msg.error } : {}),
+        sawQuota: msg.sawQuota === true,
+        ...(usage ? { usage } : {}),
       });
     }
   }

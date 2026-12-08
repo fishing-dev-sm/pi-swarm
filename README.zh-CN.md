@@ -18,7 +18,7 @@
 - **SOLO 优先、按需升格 LEADER** —— 普通人工会话默认以 `SOLO` 模式启动，通过 `swarm_activate` 或 `/swarm start` 原地升格为 `LEADER`，不丢失对话上下文。
 - **第一性原理 Mission 倒计时与 G-4 代次徽章** —— 通过 `session_bus` / `swarm_bus`（`action="mission"`）管控任务时间窗，提供自适应终端宽度的真彩 ANSI 徽章（`SWM 蜂群`、`LOCK-4` 收敛、`FINAL` 终局）及 Leader 轮次配额显示（`Gn/M` / `Gn/∞`）。
 - **Leader / Worker 上下文换代与运行时扩容提权** —— 支持同窗口无缝换代（`leader_handoff` / `swarm_leader_handoff`）及 lineage 级运行时扩容（`action="leader_budget"`、`budgetOverride`、`/swarm handoff --override [+N | N | unlimited]`），带模型防越权护栏与账本审计。
-- **多引擎与垂直能力画像** —— 统一调度 Pi 与外部 `agy` 运行时，支持垂直画像（`default`、`write`、`pcb`、`3d`、`design`、`re`、`game`）、跨模型族独立只读 Reviewer、信息回转（steer relay）与优雅回收。
+- **多引擎与垂直能力画像** —— 统一调度 Pi 与外部 `agy` 运行时，支持垂直画像（`default`、`write`、`pcb`、`pcb_qc`、`3d`、`design`、`re`、`game`）、设计/只读质检（如 `pcb` → `pcb_qc`）终稿放行门禁、跨模型族独立只读 Reviewer、信息回转（steer relay）与优雅回收。
 
 完整参考与设计文档见 [`packages/pi-agent-swarm/README.md`](packages/pi-agent-swarm/README.md) 与 [`docs/`](docs/)。
 

@@ -55,10 +55,18 @@ For `/agy on` sessions, the session-private `swarm-lead` MCP server stays attach
 - Before activation, `swarm_catalog`, `swarm_spawn`, `swarm_bus`, and `swarm_leader_handoff` are hard-gated and return an error instructing the model to call `swarm_activate` only when warranted.
 - Calling `swarm_activate` over MCP invokes the same controller validation and `leaderActivation` policy as native Pi, promotes the session to `LEADER`, updates the footer badge and bootstrap name, and immediately unlocks the remaining MCP tools on the same connection.
 
+## Orchestration-only LEADER boundaries and lineage continuation
+
+Once a session becomes an active `LEADER` (via `swarm_activate`, `/swarm start`, `/lead`, or restoration inside a leader handoff lineage), it strictly orchestrates instead of implementing changes directly (see [LEADER orchestration-only guard and lineage continuation](./leader-orchestration-guard.md) for the full guardrail matrix, external runtime `direct_policy` / `direct_restore` protocol, and reviewer sign-off gate):
+
+- **Direct-execution guardrail**: native Pi `beforeToolCall` blocks `edit`, `write`, and any non-read-only `bash` command while `sessionRole === "lead"` (allowing read-only inspection and swarm orchestration tools). `SOLO` and `implementer` worker sessions remain unrestricted.
+- **Independent reviewer sign-off**: completing a mission with `outcome: "achieved"` is rejected while any implementer deliverable lacks a passing independent read-only `reviewer` verdict (when `reviewPolicy !== "off"` or a dedicated QC profile is paired). Timeout convergence and explicit `outcome: "with_residuals"` are never deadlocked.
+- **Lineage mission-first continuation**: every generation in an active `LEADER` lineage stays in SWARM orchestration mode, even after an idle standby handoff. When `missionCountdown.requireBeforeSpawn` is enabled and no mission is live, the controller appends a tail governance anchor on the new idle turn and synchronizes `direct_policy` (`orchestrationMode: "leader_orchestrator"`, `missionActive`) and `direct_restore` orchestration metadata over `pi-agent-swarm:external-runtime:v1` so external direct runtimes enforce the same orchestration-only gate and tail anchor without mutating the static MCP tool list or system-prompt prefix.
+
 ## Verification
 
 ```sh
-npx vitest run packages/pi-agent-swarm/test/solo-leader-activation-e2e.test.ts
+npx vitest run packages/pi-agent-swarm/test/solo-leader-activation-e2e.test.ts packages/pi-agent-swarm/test/leader-orchestration-guard-e2e.test.ts
 ```
 
-The E2E suite covers default `SOLO` startup, `leaderRecycling` suppression in `SOLO` mode, `user_requested` and `large_task` structural validation, `auto`/`confirm`/`manual` policies, additive idempotent tool activation, branch persistence across reload/resume/fork, worker rejection, and `LeadMcpBridge` in-place promotion.
+The E2E suites cover default `SOLO` startup, `leaderRecycling` suppression in `SOLO` mode, `user_requested` and `large_task` structural validation, `auto`/`confirm`/`manual` policies, additive idempotent tool activation, branch persistence across reload/resume/fork, worker rejection, `LeadMcpBridge` in-place promotion with a static tool list, LEADER orchestration-only tool blocking, idle lineage mission-first tail anchoring, and independent reviewer sign-off gating.

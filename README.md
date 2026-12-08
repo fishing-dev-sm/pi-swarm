@@ -18,7 +18,7 @@ Instead of tmux or headless subprocesses, every agent runs in a **real terminal 
 - **SOLO-first on-demand leadership** — ordinary human sessions start in `SOLO` mode and promote in-place to `LEADER` via `swarm_activate` or `/swarm start` without losing conversation history.
 - **First-principles mission countdown & G-4 generation badge** — `session_bus` / `swarm_bus` (`action="mission"`) tracks bounded work windows with responsive ANSI footer badges (`SWM 蜂群`, LOCK-4 convergence, FINAL wrap-up) and live leader generation quotas (`Gn/M` / `Gn/∞`).
 - **Leader & worker context recycling with runtime budget override** — same-window leader replacement (`leader_handoff` / `swarm_leader_handoff`), lineage-scoped runtime budget expansion (`action="leader_budget"`, `budgetOverride`, `/swarm handoff --override [+N | N | unlimited]`) with strict model guardrails and ledger auditing.
-- **Multi-engine & vertical capability profiles** — supports Pi and external `agy` runtimes across vertical profiles (`default`, `write`, `pcb`, `3d`, `design`, `re`, `game`), cross-model independent read-only reviewers, steer relay, and graceful peer shutdown.
+- **Multi-engine & vertical capability profiles** — supports Pi and external `agy` runtimes across vertical profiles (`default`, `write`, `pcb`, `pcb_qc`, `3d`, `design`, `re`, `game`), paired design/read-only QC final-draft gating, cross-model independent read-only reviewers, steer relay, and graceful peer shutdown.
 
 See [`packages/pi-agent-swarm/README.md`](packages/pi-agent-swarm/README.md) and [`docs/`](docs/) for the full extension reference and architecture documentation.
 

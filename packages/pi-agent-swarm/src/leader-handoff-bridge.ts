@@ -33,6 +33,7 @@ export interface LeaderHandoffBridgeInput {
   automatic?: boolean;
   editorDraft?: string;
   deferredFollowUps?: SwarmMessage[];
+  pendingKickoffOwners?: Record<string, string>;
 }
 
 export interface LeaderHandoffBridgeEntry extends LeaderHandoffBridgeInput {

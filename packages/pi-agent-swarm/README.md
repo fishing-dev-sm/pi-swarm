@@ -95,7 +95,7 @@ Promotes a human-started `SOLO` session in-place to Swarm `LEADER`, unlocking `s
 | `reason` | Yes | Concise justification for activating swarm leadership instead of working solo. |
 | `workstreams` | When `large_task` | At least 2 distinct independent workstreams when `trigger="large_task"`. |
 
-Human-started sessions begin in `SOLO` mode: `session_spawn`, `session_bus`, `leader_handoff`, and automatic/advisory leader recycling remain disabled until leadership is activated via `swarm_activate`, `/swarm start`, or the `/swarm` menu **Spawn** action. Activation is persisted as a session branch entry (`pi-agent-swarm:leader-activation`) so `/reload`, `--resume`, and `/fork` reconstruct the branch's role. Worker sessions cannot call `swarm_activate`. See [SOLO mode and on-demand leader activation](../../docs/solo-leader-activation.md).
+Human-started sessions begin in `SOLO` mode: `session_spawn`, `session_bus`, `leader_handoff`, and automatic/advisory leader recycling remain disabled until leadership is activated via `swarm_activate`, `/swarm start`, or the `/swarm` menu **Spawn** action. Activation is persisted as a session branch entry (`pi-agent-swarm:leader-activation`) so `/reload`, `--resume`, and `/fork` reconstruct the branch's role. Worker sessions cannot call `swarm_activate`. Once active as `LEADER`, direct code edits and mutating/long-running shell commands are blocked so the leader strictly orchestrates workers and independent read-only reviewers across the lineage. See [SOLO mode and on-demand leader activation](../../docs/solo-leader-activation.md) and [LEADER orchestration-only guard](../../docs/leader-orchestration-guard.md).
 
 ### `session_spawn`
 
@@ -109,13 +109,16 @@ Creates a separate Pi process in an external terminal window.
 | `task` | No | First task sent only after authenticated readiness. |
 | `name` | No | Child session display name. |
 | `color` | No | Child color: a palette name or a `#rrggbb` hex. |
-| `model` | No | Child model as `provider/id`; defaults to inheriting the current session model. |
+| `model` | No | Child model as `provider/id`, `pi:provider/id`, or `agy:<modelId>`; defaults to inheriting the current session model. |
+| `role` | No | Worker governance role: `implementer` (default, writable), `researcher` (read-only), or `reviewer` (independent fresh-context read-only with immutable JSON verdict). |
+| `profile` | No | Optional vertical capability profile id from `~/.pi/agent/profiles/*.json` (defaults to `"default"`). Paired design/QC profiles (such as `pcb` and `pcb_qc`) are discovered dynamically. |
 | `cwd` | No | Existing directory; defaults to the current cwd. |
 
 The tool supports only TUI and RPC modes because launch may require confirmation.
 In JSON and print modes, it fails before creating a group, launcher, or window.
 Successful details include `terminalId` and `terminalVersion`.
 Context recycling requires a non-empty initial task and `allowRequests: true`. The replacement budget is authorization for automatic launches, not a per-turn deadline.
+When a domain pairs a design profile with a dedicated read-only QC profile (for example, `pcb` -> `pcb_qc`), leaders are guided to run final-draft verification through `role: "reviewer"` with the QC profile before closing a mission as `achieved`. See [Design and read-only QC profile gating](../../docs/design-qc-profile-gating.md).
 
 ### `session_bus`
 

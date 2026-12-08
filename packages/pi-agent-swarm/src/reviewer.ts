@@ -81,13 +81,22 @@ export function parseReviewerVerdict(text: string): ReviewerVerdict | undefined 
 
 export function formatReviewerTaskEnvelope(
   task: string,
-  options: { contextFiles?: readonly string[]; readableDirs?: readonly string[] } = {},
+  options: {
+    contextFiles?: readonly string[];
+    readableDirs?: readonly string[];
+    allowVerificationCli?: boolean;
+    profileId?: string;
+  } = {},
 ): string {
+  const toolBoundaryLine = options.allowVerificationCli
+    ? `Use read-only file inspection tools and this profile's read-only verification CLIs/analyzers${options.profileId ? ` (${options.profileId})` : ""} without modifying or overwriting original project files. Do NOT edit design or source files.`
+    : "Use only read-only file inspection tools and side-effect-free read-only shell commands (e.g. ls, rg, find without -exec/-delete, git status/diff/log/show, unzip -l). Do NOT run write tools or script interpreters.";
   const headerLines = [
     "[Independent Read-Only Reviewer Contract]",
     "You are an independent read-only reviewer in a fresh context.",
     "Evaluate every acceptance criterion against real workspace files, diffs, and concrete evidence.",
     "Do NOT trust unverified claims of completion and do NOT modify workspace files.",
+    toolBoundaryLine,
     "Return a single strict JSON object with keys:",
     '  {"verdict": "pass|fail|uncertain", "score": 0.0..1.0, "blocking_issues": [], "non_blocking_issues": [], "evidence_checked": [], "recommended_next_step": "accept|revise|human_review"}',
   ];
@@ -249,16 +258,44 @@ export function formatReviewGovernanceReminder(params: {
   taskId: string;
   implementerName: string;
   implementerModel?: string;
+  implementerProfile?: string;
+  recommendedReviewerProfile?: string;
   suggestedReviewerModels: readonly string[];
 }): string {
   const modelHint =
     params.suggestedReviewerModels.length > 0
       ? ` Recommended cross-family reviewer model(s): ${params.suggestedReviewerModels.join(" or ")}.`
       : "";
+  if (params.recommendedReviewerProfile) {
+    const profileTag = params.implementerProfile ? ` (profile="${params.implementerProfile}")` : "";
+    const avoidDesignNote = params.implementerProfile
+      ? ` (do not use writable profile="${params.implementerProfile}" for QC)`
+      : "";
+    return `\n\n[Swarm Governance — Final-Draft QC Required] Implementer ${params.implementerName}${profileTag} reported results for task "${params.taskId}", and no independent QC reviewer "pass" verdict is recorded yet. Before accepting or delivering the final draft, spawn an independent read-only QC reviewer with role="reviewer" and profile="${params.recommendedReviewerProfile}"${avoidDesignNote} to run full read-only verification and emit an immutable JSON verdict.${modelHint}`;
+  }
   if (params.policy === "required") {
     return `\n\n[Swarm Governance — Review Required] Implementer ${params.implementerName} reported results for task "${params.taskId}", and no independent reviewer "pass" verdict is recorded yet. Before closing out this task, spawn an independent read-only reviewer (role="reviewer") to verify real files/diffs.${modelHint}`;
   }
   return `\n\n[Swarm Governance — Review Suggested] Implementer ${params.implementerName} reported results for task "${params.taskId}" with no independent reviewer verdict yet. For substantive code/doc/hardware changes, consider spawning role="reviewer" in a fresh read-only context.${modelHint}`;
+}
+
+export function formatQcProfileMismatchNotice(params: {
+  taskId: string;
+  reviewerProfile: string;
+  requiredQcProfile: string;
+}): string {
+  return `\n\n[Swarm Governance — Dedicated QC Profile Required] Task "${params.taskId}" requires final-draft QC via profile="${params.requiredQcProfile}", but this review ran with profile="${params.reviewerProfile}". Spawn an independent read-only reviewer with role="reviewer" and profile="${params.requiredQcProfile}" before accepting the final deliverable.`;
+}
+
+export function formatQcRevisionGuidance(params: {
+  taskId: string;
+  qcProfile: string;
+  designProfile: string;
+  blockingIssues: readonly string[];
+}): string {
+  const issueText =
+    params.blockingIssues.length > 0 ? ` Blocking issues: ${params.blockingIssues.slice(0, 5).join("; ")}.` : "";
+  return `\n\n[Swarm Governance — Route QC Fixes Back To Design] QC reviewer (profile="${params.qcProfile}") failed task "${params.taskId}".${issueText} Route design/layout fixes back to role="implementer" with profile="${params.designProfile}", then re-verify the revised final draft with role="reviewer" and profile="${params.qcProfile}".`;
 }
 
 export function formatReviewerEscalationNotice(params: {
@@ -269,6 +306,15 @@ export function formatReviewerEscalationNotice(params: {
   const issueText =
     params.blockingIssues.length > 0 ? ` Blocking issues: ${params.blockingIssues.slice(0, 5).join("; ")}.` : "";
   return `\n\n[Swarm Escalation — Reviewer Circuit Open] Task "${params.taskId}" has received ${params.consecutiveFails} consecutive reviewer "fail" verdicts.${issueText} Stop the implementer/reviewer retry loop and escalate to the human user for a decision.`;
+}
+
+export function formatReviewerMissingVerdictNotice(params: {
+  reviewerName: string;
+  taskId: string;
+  interruptedSignal?: string;
+}): string {
+  const interruptText = params.interruptedSignal ? ` Interruption signal detected: ${params.interruptedSignal}.` : "";
+  return `\n\n[Swarm Governance — Reviewer Turn Ended Without Valid Verdict] Reviewer ${params.reviewerName} (task "${params.taskId}") finished its turn without emitting a valid protocol JSON verdict and is now idle (it will NOT produce further output on its own).${interruptText} Do not wait passively: inspect the reply/error above, then send a follow-up via swarm_bus/session_bus to resume it or spawn a replacement reviewer.`;
 }
 
 function stringList(value: unknown, field: string): string[] {

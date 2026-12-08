@@ -106,7 +106,9 @@
   ],
   "appendSystemPrompt": null,
   "defaultModel": null,                 // 仅人工 CLI 缺省生效；swarm 显式 model 优先
+  "reviewerProfile": "pcb_qc",          // 可选；省略时若存在 <id>_qc.json 也会自动配对
   "readonlyOverlay": {                  // role 为 reviewer / researcher 时强制生效
+    "allowBash": false,                 // 可选；专职只读 QC profile 默认放行 bash 跑只读校验器但仍禁 edit/write
     "mcpProfiles": [],
     "skills": [
       "~/.pi/lceda-skills/easyeda-schematic-review-skill",
@@ -134,14 +136,17 @@
 }
 ```
 
-### 1.3 六类本机垂类边界表
+### 1.3 本机垂类边界表
+
+> 注：`pi_pcb` 已拆分为纯设计画像 `pcb` 与专职只读质检画像 `pcb_qc`，动态配对与最终稿质检门禁的正式实现说明见 [design-qc-profile-gating.md](../design-qc-profile-gating.md)。
 
 | Profile | 资源并发模型 | 只读角色（`reviewer`/`researcher`）行为 | 特殊约束 |
 |---|---|---|---|
 | `default` | 无锁，读并行 / 写靠 S4 worktree | 仅只读核心工具 | 常规编码/调研默认选它，零 MCP 税 |
 | `write` | 无锁，读并行 / 写靠 S4 worktree | 保留评审/校对 skill（`xiezuo-review`/`xiezuo-finalize`） | 纯文本，适合章节级 fan-out |
 | `3d` | `gui:solidcraft` / `gui:freecad` / `gui:blender` 各 `concurrency=1` | 剥离写 MCP 或仅允许截图/检查，禁止写模型 | 启动前 probe 控制端口 |
-| `pcb` | `gui:lceda`（及可选 `kicad`）`concurrency=1` | 剥离 `lceda`/`kicad` 写 MCP，仅挂 review skills | 严禁默认目录跳转 |
+| `pcb` | `gui:lceda`（及可选 `kicad`）`concurrency=1` | 剥离 `lceda`/`kicad` 写 MCP，仅挂 review skills | 专注原理图/选型/PCB 布局布线；与 `pcb_qc` 配对（`qc=pcb_qc`），严禁默认目录跳转 |
+| `pcb_qc` | 无锁（零写型 EDA MCP，可与 `pcb` 并行） | 禁用 `edit`/`write`，保留 `bash` 运行只读质检 CLI/仿真分析脚本（`boardproof`、`kicad-happy`、`ngspice`） | 专职只读质检与下单放行门禁（LCEDA Pro + KiCad 双轨）；`pcb` 最终稿交付前必须通过 `role="reviewer", profile="pcb_qc"` 放行 |
 | `design` | `gui:photocraft` / `gui:vectorcraft` 各 `concurrency=1` | 剥离写 MCP，保留图解/审美评审 skill | 待外部修完端口冲突后可与 `3d` 并行 |
 | `re` | 按目标样本隔离，`budgetTier: "heavy"` | 只读静态分析 | 独立长超时预算档位 |
 | `game` | `orchestration: "macro-opaque"` | 默认拒绝作为 reviewer | 自带 49 subagent 扩展；swarm 中仅作黑盒部门接入，禁止双层套娃 |

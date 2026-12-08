@@ -67,6 +67,7 @@ function probeUnixSocketAlive(socketPath: string): Promise<boolean> {
 export interface LeadMcpBridgeActions {
   getContext: () => ExtensionContext | undefined;
   getRole: () => SwarmRole;
+  getVerticalCapabilitiesHint?: (ctx: ExtensionContext) => string | undefined;
   activateLeader?: (ctx: ExtensionContext, input: ActivateLeaderInput) => Promise<ActivateLeaderResult>;
   catalog: (ctx: ExtensionContext) => SwarmCatalogResult;
   spawn: (ctx: ExtensionContext, input: SpawnSessionInput) => Promise<SpawnSessionResult>;
@@ -142,7 +143,7 @@ const LEAD_MCP_TOOLS = [
   {
     name: "swarm_catalog",
     description:
-      "Inspect live vertical capability profiles (default, write, pcb, 3d, design, re, game), project hints, and concrete models across Pi and agy pools (including recent sawQuota flags).",
+      "Inspect live vertical capability profiles configured in this environment, project hints, and concrete models across Pi and agy pools (including recent sawQuota flags).",
     inputSchema: {
       type: "object",
       properties: {},
@@ -157,7 +158,11 @@ const LEAD_MCP_TOOLS = [
       type: "object",
       properties: {
         role: { type: "string", enum: ["implementer", "researcher", "reviewer"] },
-        profile: { type: "string" },
+        profile: {
+          type: "string",
+          description:
+            'Optional capability profile id (defaults to "default"). Non-default profiles behave identically to default workers except they load extra domain MCPs/skills; as LEADER, autonomously choose the matching profile when a subtask requires capabilities not loaded in the current session.',
+        },
         model: { type: "string" },
         task: { type: "string" },
         name: { type: "string" },
@@ -512,7 +517,7 @@ export class LeadMcpBridge {
       return {
         jsonrpc: "2.0",
         id: id ?? null,
-        result: { tools: LEAD_MCP_TOOLS },
+        result: { tools: this.buildToolList() },
       };
     }
 
@@ -549,6 +554,29 @@ export class LeadMcpBridge {
       id: id ?? null,
       error: { code: -32601, message: `Method not found: ${method}` },
     };
+  }
+
+  private buildToolList(): readonly Record<string, unknown>[] {
+    const ctx = this.actions.getContext();
+    const verticalHint = ctx ? this.actions.getVerticalCapabilitiesHint?.(ctx) : undefined;
+    if (!verticalHint) return LEAD_MCP_TOOLS;
+    return LEAD_MCP_TOOLS.map((tool) => {
+      if (tool.name !== "swarm_spawn") return tool;
+      const baseProfile = tool.inputSchema.properties.profile;
+      return {
+        ...tool,
+        inputSchema: {
+          ...tool.inputSchema,
+          properties: {
+            ...tool.inputSchema.properties,
+            profile: {
+              ...baseProfile,
+              description: `${baseProfile.description}\n\n${verticalHint}`,
+            },
+          },
+        },
+      };
+    });
   }
 
   private async executeTool(name: string, args: Record<string, unknown>): Promise<unknown> {
