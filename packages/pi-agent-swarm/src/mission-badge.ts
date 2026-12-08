@@ -22,12 +22,6 @@ export interface MissionBadgeOptions {
   leaderGeneration?: LeaderGenerationBadgeInfo;
 }
 
-interface PhaseColors {
-  main: string;
-  hi: string;
-  sub: string;
-}
-
 const SHORT_BUDGET_SEC_MODE_MS = 3 * 60_000;
 const ACTIVE_SEC_SWITCH_SECONDS = 120;
 const CLOSING_WINDOW_MS = 5 * 60_000;
@@ -42,91 +36,13 @@ export const MISSION_BADGE_TIER_MIN_WIDTH: Readonly<Record<MissionBadgeTier, num
   L4: 13,
 });
 
-function hexToRgb(hex: string): [number, number, number] {
-  return [
-    Number.parseInt(hex.slice(1, 3), 16),
-    Number.parseInt(hex.slice(3, 5), 16),
-    Number.parseInt(hex.slice(5, 7), 16),
-  ];
-}
-
-function rgbToHex(r: number, g: number, b: number): string {
-  return `#${[r, g, b]
-    .map((v) =>
-      Math.round(Math.max(0, Math.min(255, v)))
-        .toString(16)
-        .padStart(2, "0"),
-    )
-    .join("")}`;
-}
-
-function hexToHsl(hex: string): [number, number, number] {
-  const [r, g, b] = hexToRgb(hex).map((v) => v / 255);
-  const max = Math.max(r, g, b);
-  const min = Math.min(r, g, b);
-  const l = (max + min) / 2;
-  if (max === min) return [0, 0, l * 100];
-  const d = max - min;
-  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
-  let h = 0;
-  if (max === r) h = (g - b) / d + (g < b ? 6 : 0);
-  else if (max === g) h = (b - r) / d + 2;
-  else h = (r - g) / d + 4;
-  return [h * 60, s * 100, l * 100];
-}
-
-function hslToHex(h: number, s: number, l: number): string {
-  const hue = ((h % 360) + 360) % 360;
-  const sat = s / 100;
-  const lig = l / 100;
-  const c = (1 - Math.abs(2 * lig - 1)) * sat;
-  const x = c * (1 - Math.abs(((hue / 60) % 2) - 1));
-  const m = lig - c / 2;
-  let r = 0;
-  let g = 0;
-  let b = 0;
-  if (hue < 60) {
-    r = c;
-    g = x;
-  } else if (hue < 120) {
-    r = x;
-    g = c;
-  } else if (hue < 180) {
-    g = c;
-    b = x;
-  } else if (hue < 240) {
-    g = x;
-    b = c;
-  } else if (hue < 300) {
-    r = x;
-    b = c;
-  } else {
-    r = c;
-    b = x;
-  }
-  return rgbToHex((r + m) * 255, (g + m) * 255, (b + m) * 255);
-}
-
-function shiftLightness(hex: string, deltaL: number): string {
-  const [h, s, l] = hexToHsl(hex);
-  return hslToHex(h, s, Math.max(0, Math.min(100, l + deltaL)));
-}
-
-function derivePhase(main: string): PhaseColors {
-  return {
-    main,
-    hi: shiftLightness(main, 18),
-    sub: shiftLightness(main, -18),
-  };
-}
-
-/** Linguist-derived theme matching FACC theme1 & pi-agent-swarm color.ts. */
+/** Linguist-derived theme matching FACC theme1 & pi-agent-swarm color.ts (precomputed +/-18% HSL lightness). */
 const PALETTE = {
-  green: derivePhase("#41b883"), // Vue
-  yellow: derivePhase("#ffc85a"), // ROLE_BADGE_BACKGROUND
-  orange: derivePhase("#dea584"), // Rust
-  red: derivePhase("#c22d40"), // Scala
-  dangerBg: shiftLightness("#c22d40", -18),
+  green: { main: "#41b883", hi: "#82d3af", sub: "#297453" }, // Vue
+  yellow: { main: "#ffc85a", hi: "#ffe7b6", sub: "#fda900" }, // ROLE_BADGE_BACKGROUND
+  orange: { main: "#dea584", hi: "#f1dacc", sub: "#cb703c" }, // Rust
+  red: { main: "#c22d40", hi: "#dd6e7c", sub: "#771c27" }, // Scala
+  dangerBg: "#771c27",
 } as const;
 
 type ActiveStage = "healthy" | "mid" | "closing";
@@ -168,6 +84,29 @@ function flashBadge(text: string, now: number): string {
   return on ? badge(text, PALETTE.dangerBg, "#ffffff") : badge(text, PALETTE.red.hi, PALETTE.dangerBg);
 }
 
+function pickL4Badge(withGen: string, fallback: string, genSegment: string, availableColumns: number): string {
+  if (genSegment && (availableColumns <= 0 || visibleWidth(withGen) <= availableColumns)) return withGen;
+  return fallback;
+}
+
+function renderProgressBar(
+  cells: number,
+  frac: number,
+  fillChar: string,
+  fillColor: string,
+  emptyChar: string,
+  emptyColor: string,
+): string {
+  const filled = Math.max(1, Math.round(frac * cells));
+  let out = "";
+  for (let i = 0; i < cells; i += 1) {
+    out += colorize(i < filled ? fillChar : emptyChar, i < filled ? fillColor : emptyColor);
+  }
+  return out;
+}
+
+const TIER_CELLS: Readonly<Record<Exclude<MissionBadgeTier, "L4">, number>> = { full: 10, L1: 6, L2: 4, L3: 2 };
+
 function renderActiveBadge(
   budgetMs: number,
   remainMs: number,
@@ -191,39 +130,29 @@ function renderActiveBadge(
   const mainTime = secMode ? formatMmSs(remainMs) : `${Math.max(1, Math.ceil(remainMs / 60_000))}m`;
 
   if (tier === "L4") {
-    const withGen = genSegment
-      ? `${badge(" SWM ", phase.main, fg)}${genSegment}${badge(` ${mainTime} `, phase.main, fg)}`
-      : "";
-    if (withGen && (availableColumns <= 0 || visibleWidth(withGen) <= availableColumns)) {
-      return withGen;
-    }
-    return badge(` SWM ${mainTime} `, phase.main, fg);
+    return pickL4Badge(
+      `${badge(" SWM ", phase.main, fg)}${genSegment}${badge(` ${mainTime} `, phase.main, fg)}`,
+      badge(` SWM ${mainTime} `, phase.main, fg),
+      genSegment,
+      availableColumns,
+    );
   }
 
-  const cells = tier === "full" ? 10 : tier === "L1" ? 6 : tier === "L2" ? 4 : 2;
-  const filled = Math.max(1, Math.round(frac * cells));
-  let bar = "";
-  for (let i = 0; i < cells; i += 1) {
-    bar += colorize(i < filled ? "▰" : "▱", i < filled ? phase.main : phase.sub);
-  }
+  const bar = renderProgressBar(TIER_CELLS[tier], frac, "▰", phase.main, "▱", phase.sub);
   const sym = colorize("▸", phase.hi);
+  const shortHead = `${badge(" SWM ", phase.main, fg)}${genSegment}`;
+  const simpleTime = badge(` ${mainTime} `, phase.main, fg);
 
-  if (tier === "L3") {
-    return `${badge(" SWM ", phase.main, fg)}${genSegment} ${bar} ${sym} ${badge(` ${mainTime} `, phase.main, fg)}`;
-  }
-
-  if (tier === "L2") {
-    return `${badge(" SWM ", phase.main, fg)}${genSegment} ${bar} ${sym} ${badge(` ${mainTime} `, phase.main, fg)} ${badge(ACTIVE_STATUS_ZH[stage], phase.main, fg)}`;
-  }
-
-  if (tier === "L1") {
-    return `${badge(" SWM ", phase.main, fg)}${genSegment} ${bar} ${sym} ${badge(` ${mainTime} `, phase.main, fg)} ${badge(ACTIVE_STATUS_FULL[stage], phase.main, fg)}`;
-  }
+  if (tier === "L3") return `${shortHead} ${bar} ${sym} ${simpleTime}`;
+  if (tier === "L2")
+    return `${shortHead} ${bar} ${sym} ${simpleTime} ${badge(ACTIVE_STATUS_ZH[stage], phase.main, fg)}`;
+  if (tier === "L1")
+    return `${shortHead} ${bar} ${sym} ${simpleTime} ${badge(ACTIVE_STATUS_FULL[stage], phase.main, fg)}`;
 
   const head = `${badge(" SWM 蜂群 ", phase.main, fg)}${genSegment}`;
   const budgetMin = Math.max(1, Math.round(safeBudget / 60_000));
   const timeBadge = secMode
-    ? badge(` ${mainTime} `, phase.main, fg)
+    ? simpleTime
     : badge(` ${mainTime}`, phase.main, fg) + badge(`/${budgetMin}m `, phase.main, phase.sub);
   return `${head} ${bar} ${sym} ${timeBadge} ${badge(ACTIVE_STATUS_FULL[stage], phase.main, fg)}`;
 }
@@ -236,49 +165,20 @@ function renderConvergingBadge(
   genSegment: string,
   availableColumns: number,
 ): string {
-  const safeTotal = Math.max(1, graceTotalMs);
-  const frac = clamp01(remainMs / safeTotal);
+  const frac = clamp01(remainMs / Math.max(1, graceTotalMs));
   const mainTime = formatMmSs(remainMs);
-  const orangeFg = contrastTextColor(PALETTE.orange.main);
+  const lock = badge(" 鎖閘 ", PALETTE.dangerBg, "#ffffff");
+  const time = badge(` ${mainTime} `, PALETTE.red.main, "#ffffff");
 
-  const renderBar = (cells: number): string => {
-    const left = Math.max(1, Math.round(frac * cells));
-    let out = "";
-    for (let i = 0; i < cells; i += 1) {
-      out += colorize(i < left ? "╱" : "┄", i < left ? PALETTE.red.hi : PALETTE.red.sub);
-    }
-    return out;
-  };
+  if (tier === "L4") return pickL4Badge(`${lock}${genSegment}${time}`, `${lock}${time}`, genSegment, availableColumns);
 
-  if (tier === "L4") {
-    const withGen = genSegment
-      ? badge(" 鎖閘 ", PALETTE.dangerBg, "#ffffff") + genSegment + badge(` ${mainTime} `, PALETTE.red.main, "#ffffff")
-      : "";
-    if (withGen && (availableColumns <= 0 || visibleWidth(withGen) <= availableColumns)) {
-      return withGen;
-    }
-    return badge(" 鎖閘 ", PALETTE.dangerBg, "#ffffff") + badge(` ${mainTime} `, PALETTE.red.main, "#ffffff");
-  }
+  const bar = renderProgressBar(TIER_CELLS[tier], frac, "╱", PALETTE.red.hi, "┄", PALETTE.red.sub);
+  if (tier === "L3") return `${lock}${genSegment} ${bar} ${time}`;
 
-  if (tier === "L3") {
-    return `${badge(" 鎖閘 ", PALETTE.dangerBg, "#ffffff")}${genSegment} ${renderBar(2)} ${badge(` ${mainTime} `, PALETTE.red.main, "#ffffff")}`;
-  }
-
-  if (tier === "L2") {
-    const head =
-      badge(" SWM ", PALETTE.orange.main, orangeFg) + badge(" 鎖閘 ", PALETTE.dangerBg, "#ffffff") + genSegment;
-    return `${head} ${renderBar(4)} ${badge(` ${mainTime} `, PALETTE.red.main, "#ffffff")}`;
-  }
-
-  if (tier === "L1") {
-    const head =
-      badge(" SWM ", PALETTE.orange.main, orangeFg) + badge(" 鎖閘 ", PALETTE.dangerBg, "#ffffff") + genSegment;
-    return `${head} ${renderBar(6)} ${colorize("⊘", PALETTE.red.hi)} ${badge(` ${mainTime} `, PALETTE.red.main, "#ffffff")} ${badge(" 収斂 ", PALETTE.dangerBg, "#ffffff")}`;
-  }
-
-  const head =
-    badge(" SWM ", PALETTE.orange.main, orangeFg) + badge(" 鎖閘 ", PALETTE.dangerBg, "#ffffff") + genSegment;
-  return `${head} ${renderBar(10)} ${colorize("⊘", PALETTE.red.hi)} ${badge(` ${mainTime} `, PALETTE.red.main, "#ffffff")} ${badge(" 収斂 WRAP ", PALETTE.dangerBg, "#ffffff")}`;
+  const head = badge(" SWM ", PALETTE.orange.main, contrastTextColor(PALETTE.orange.main)) + lock + genSegment;
+  if (tier === "L2") return `${head} ${bar} ${time}`;
+  const label = tier === "L1" ? " 収斂 " : " 収斂 WRAP ";
+  return `${head} ${bar} ${colorize("⊘", PALETTE.red.hi)} ${time} ${badge(label, PALETTE.dangerBg, "#ffffff")}`;
 }
 
 /** Plan B FINAL badge (`SWM|FINAL[|Gn/M] ╳╳╳╳╳╳ MM:SS AUTO`) with 400ms inverted flash. */
@@ -290,32 +190,25 @@ function renderFinalBadge(
   availableColumns: number,
 ): string {
   const mainTime = formatMmSs(remainMs);
-  const blink = Math.floor(now / FINAL_FLASH_PERIOD_MS) % 2 === 0;
-  const xColor = blink ? PALETTE.red.hi : PALETTE.dangerBg;
+  const xColor = Math.floor(now / FINAL_FLASH_PERIOD_MS) % 2 === 0 ? PALETTE.red.hi : PALETTE.dangerBg;
   const xBar = (cells: number): string => colorize("╳".repeat(cells), xColor);
+  const finalTag = flashBadge(" FINAL ", now);
+  const time = badge(` ${mainTime} `, PALETTE.dangerBg, "#ffffff");
 
   if (tier === "L4") {
-    const withGen = genSegment
-      ? flashBadge(" FINAL ", now) + genSegment + badge(` ${mainTime} `, PALETTE.dangerBg, "#ffffff")
-      : "";
-    if (withGen && (availableColumns <= 0 || visibleWidth(withGen) <= availableColumns)) {
-      return withGen;
-    }
-    return flashBadge(` FINAL ${mainTime} `, now);
+    return pickL4Badge(
+      `${finalTag}${genSegment}${time}`,
+      flashBadge(` FINAL ${mainTime} `, now),
+      genSegment,
+      availableColumns,
+    );
   }
+  if (tier === "L3") return `${finalTag}${genSegment} ${xBar(2)} ${time}`;
 
-  if (tier === "L3") {
-    return `${flashBadge(" FINAL ", now)}${genSegment} ${xBar(2)} ${badge(` ${mainTime} `, PALETTE.dangerBg, "#ffffff")}`;
-  }
-
-  if (tier === "L2") {
-    const head = badge(" SWM ", PALETTE.red.main, "#ffffff") + flashBadge(" FINAL ", now) + genSegment;
-    return `${head} ${xBar(4)} ${badge(` ${mainTime} `, PALETTE.dangerBg, "#ffffff")}`;
-  }
-
+  const head = badge(" SWM ", PALETTE.red.main, "#ffffff") + finalTag + genSegment;
+  if (tier === "L2") return `${head} ${xBar(4)} ${time}`;
   // Full and L1 both fit comfortably within 38+gen columns without degradation.
-  const head = badge(" SWM ", PALETTE.red.main, "#ffffff") + flashBadge(" FINAL ", now) + genSegment;
-  return `${head} ${xBar(6)} ${badge(` ${mainTime} `, PALETTE.dangerBg, "#ffffff")} ${flashBadge(" AUTO ", now)}`;
+  return `${head} ${xBar(6)} ${time} ${flashBadge(" AUTO ", now)}`;
 }
 
 /**

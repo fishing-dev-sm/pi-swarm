@@ -1,7 +1,16 @@
 import type { ContextRecyclingLaunch } from "./context-recycling.js";
+import type { SwarmEngineKind } from "./ledger.js";
 import type { SwarmRole } from "./profiles.js";
 
 const RELOAD_HANDOFFS = Symbol.for("pi-agent-swarm/reload-handoffs");
+
+export interface ReloadPendingReviewTask {
+  implementerSessionId: string;
+  implementerName: string;
+  implementerModel: string;
+  implementerProfile: string;
+  recommendedReviewerProfile?: string;
+}
 
 export interface SwarmReloadHandoff {
   invite: string;
@@ -13,6 +22,11 @@ export interface SwarmReloadHandoff {
   name?: string;
   color?: string;
   parentSessionId?: string;
+  profile?: string;
+  runtime?: SwarmEngineKind;
+  runtimeModel?: string;
+  readableDirs?: string[];
+  pendingReviewTasks?: [string, ReloadPendingReviewTask][];
   contextRecycling?: ContextRecyclingLaunch;
   expiresAt: number;
 }

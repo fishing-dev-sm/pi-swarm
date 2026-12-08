@@ -84,6 +84,7 @@ interface InternalTaskBudget {
   taskId: string;
   tier: ProfileBudgetTier;
   startedAt: number;
+  lastSeenNow: number;
   iterations: number;
   totalTokens: number;
   costUsd: number;
@@ -91,6 +92,14 @@ interface InternalTaskBudget {
   lastFailureClass?: string;
   repeatedFailureCount: number;
   sawQuotaModels: Set<string>;
+}
+
+function finiteNonNeg(value: number | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function emptyByEngine(): Record<SwarmEngineKind, { tokens: number; costUsd: number; turns: number }> {
+  return { pi: { tokens: 0, costUsd: 0, turns: 0 }, agy: { tokens: 0, costUsd: 0, turns: 0 } };
 }
 
 /**
@@ -107,17 +116,16 @@ export class SwarmBudgetTracker {
 
   startTask(taskId: string, tier: ProfileBudgetTier = "standard"): void {
     if (this.tasks.has(taskId)) return;
+    const startedAt = this.now();
     this.tasks.set(taskId, {
       taskId,
       tier,
-      startedAt: this.now(),
+      startedAt,
+      lastSeenNow: startedAt,
       iterations: 0,
       totalTokens: 0,
       costUsd: 0,
-      byEngine: {
-        pi: { tokens: 0, costUsd: 0, turns: 0 },
-        agy: { tokens: 0, costUsd: 0, turns: 0 },
-      },
+      byEngine: emptyByEngine(),
       repeatedFailureCount: 0,
       sawQuotaModels: new Set(),
     });
@@ -138,18 +146,24 @@ export class SwarmBudgetTracker {
       entry = this.tasks.get(params.taskId);
     }
     if (!entry) return;
+    // An explicit tier may promote/sync a task that was started with an implicit default.
+    if (params.tier && entry.tier !== params.tier) {
+      entry.tier = params.tier;
+    }
     entry.iterations += 1;
-    const tokens =
-      params.usage?.totalTokens ??
-      (params.usage?.inputTokens !== undefined || params.usage?.outputTokens !== undefined
-        ? (params.usage.inputTokens ?? 0) + (params.usage.outputTokens ?? 0)
-        : 0);
-    const costUsd = params.usage?.costUsd ?? 0;
+    const rawTokens =
+      params.usage?.totalTokens !== undefined
+        ? params.usage.totalTokens
+        : params.usage?.inputTokens !== undefined || params.usage?.outputTokens !== undefined
+          ? (params.usage.inputTokens ?? 0) + (params.usage.outputTokens ?? 0)
+          : 0;
+    const tokens = finiteNonNeg(rawTokens);
+    const costUsd = finiteNonNeg(params.usage?.costUsd);
 
-    entry.totalTokens += Math.max(0, tokens);
-    entry.costUsd += Math.max(0, costUsd);
-    entry.byEngine[params.engine].tokens += Math.max(0, tokens);
-    entry.byEngine[params.engine].costUsd += Math.max(0, costUsd);
+    entry.totalTokens += tokens;
+    entry.costUsd += costUsd;
+    entry.byEngine[params.engine].tokens += tokens;
+    entry.byEngine[params.engine].costUsd += costUsd;
     entry.byEngine[params.engine].turns += 1;
 
     if (params.sawQuota) {
@@ -172,11 +186,33 @@ export class SwarmBudgetTracker {
   evaluate(taskId: string, settings: SwarmBudgetSettings): BudgetCheckOutcome {
     const entry = this.tasks.get(taskId);
     if (!entry) {
-      this.startTask(taskId, "standard");
-      return this.evaluate(taskId, settings);
+      // Pure queries must not seed a task and thereby pin an unstarted tier to "standard".
+      return {
+        status: "ok",
+        snapshot: {
+          taskId,
+          tier: "standard",
+          iterations: 0,
+          elapsedMs: 0,
+          totalTokens: 0,
+          costUsd: 0,
+          byEngine: emptyByEngine(),
+          repeatedFailureCount: 0,
+          sawQuotaModels: [],
+          budgetLeft: {
+            iterations: settings.standard.maxIterations,
+            durationMs: settings.standard.maxDurationMs,
+            tokens: settings.standard.maxTokens,
+            costUsd: Number(settings.standard.maxCostUsd.toFixed(6)),
+          },
+        },
+      };
     }
     const limits = entry.tier === "heavy" ? settings.heavy : settings.standard;
-    const elapsedMs = Math.max(0, this.now() - entry.startedAt);
+    const now = this.now();
+    const effectiveNow = Math.max(now, entry.lastSeenNow);
+    entry.lastSeenNow = effectiveNow;
+    const elapsedMs = Math.max(0, effectiveNow - entry.startedAt);
     const snapshot: TaskBudgetSnapshot = {
       taskId: entry.taskId,
       tier: entry.tier,
@@ -184,10 +220,7 @@ export class SwarmBudgetTracker {
       elapsedMs,
       totalTokens: entry.totalTokens,
       costUsd: Number(entry.costUsd.toFixed(6)),
-      byEngine: {
-        pi: { ...entry.byEngine.pi },
-        agy: { ...entry.byEngine.agy },
-      },
+      byEngine: { pi: { ...entry.byEngine.pi }, agy: { ...entry.byEngine.agy } },
       ...(entry.lastFailureClass ? { repeatedFailureClass: entry.lastFailureClass } : {}),
       repeatedFailureCount: entry.repeatedFailureCount,
       sawQuotaModels: [...entry.sawQuotaModels],
@@ -199,45 +232,37 @@ export class SwarmBudgetTracker {
       },
     };
 
-    if (entry.repeatedFailureCount >= limits.maxRepeatedFailures) {
-      return {
-        status: "escalate",
-        reason: "repeated_failure_stop",
-        detail: `Task ${taskId} hit repeated failure "${entry.lastFailureClass}" ${entry.repeatedFailureCount} times (limit ${limits.maxRepeatedFailures}).`,
-        snapshot,
-      };
-    }
-    if (entry.iterations >= limits.maxIterations) {
-      return {
-        status: "escalate",
-        reason: "max_iterations_exceeded",
-        detail: `Task ${taskId} reached ${entry.iterations}/${limits.maxIterations} iterations (${entry.tier} tier).`,
-        snapshot,
-      };
-    }
-    if (elapsedMs >= limits.maxDurationMs) {
-      return {
-        status: "escalate",
-        reason: "max_duration_exceeded",
-        detail: `Task ${taskId} exceeded max duration (${elapsedMs}ms >= ${limits.maxDurationMs}ms, ${entry.tier} tier).`,
-        snapshot,
-      };
-    }
-    if (entry.totalTokens >= limits.maxTokens) {
-      return {
-        status: "escalate",
-        reason: "max_tokens_exceeded",
-        detail: `Task ${taskId} exceeded token budget (${entry.totalTokens}/${limits.maxTokens}, ${entry.tier} tier).`,
-        snapshot,
-      };
-    }
-    if (entry.costUsd >= limits.maxCostUsd) {
-      return {
-        status: "escalate",
-        reason: "max_cost_exceeded",
-        detail: `Task ${taskId} exceeded cost budget ($${entry.costUsd.toFixed(4)}/$${limits.maxCostUsd}, ${entry.tier} tier).`,
-        snapshot,
-      };
+    const escalations: Array<
+      readonly [boolean, Extract<BudgetCheckOutcome, { status: "escalate" }>["reason"], string]
+    > = [
+      [
+        entry.repeatedFailureCount >= limits.maxRepeatedFailures,
+        "repeated_failure_stop",
+        `Task ${taskId} hit repeated failure "${entry.lastFailureClass}" ${entry.repeatedFailureCount} times (limit ${limits.maxRepeatedFailures}).`,
+      ],
+      [
+        entry.iterations >= limits.maxIterations,
+        "max_iterations_exceeded",
+        `Task ${taskId} reached ${entry.iterations}/${limits.maxIterations} iterations (${entry.tier} tier).`,
+      ],
+      [
+        elapsedMs >= limits.maxDurationMs,
+        "max_duration_exceeded",
+        `Task ${taskId} exceeded max duration (${elapsedMs}ms >= ${limits.maxDurationMs}ms, ${entry.tier} tier).`,
+      ],
+      [
+        entry.totalTokens >= limits.maxTokens,
+        "max_tokens_exceeded",
+        `Task ${taskId} exceeded token budget (${entry.totalTokens}/${limits.maxTokens}, ${entry.tier} tier).`,
+      ],
+      [
+        entry.costUsd >= limits.maxCostUsd,
+        "max_cost_exceeded",
+        `Task ${taskId} exceeded cost budget ($${entry.costUsd.toFixed(4)}/$${limits.maxCostUsd}, ${entry.tier} tier).`,
+      ],
+    ];
+    for (const [triggered, reason, detail] of escalations) {
+      if (triggered) return { status: "escalate", reason, detail, snapshot };
     }
     return { status: "ok", snapshot };
   }

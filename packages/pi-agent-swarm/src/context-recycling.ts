@@ -1,6 +1,7 @@
-import { createHash, randomBytes } from "node:crypto";
-import { mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, open, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
+import { errorMessage, isMissingError, isRecord, writeFileAtomic } from "./internal-utils.js";
 import type { WorkerRole } from "./profiles.js";
 
 export const WORKER_RECYCLING_DIRECTORY = join(".pi", "agent-swarm");
@@ -24,6 +25,8 @@ export const SECRET_PATTERNS = [
   /PI_SWARM_INVITE/iu,
   /PI_SWARM_KICKOFF_CAPABILITY/iu,
   /PI_SWARM_GROUP_SECRET/iu,
+  /PI_SWARM_MCP_TOKEN/iu,
+  /Bearer\s+[a-f0-9]{64}\b/iu,
 ];
 
 export type WorkerTaskProfile = "short" | "long" | "auto";
@@ -203,21 +206,32 @@ export function contextHandoffDecision(
   return taskStatus === "completed" ? "complete" : "handoff";
 }
 
-export function workerLineagePaths(projectRoot: string, lineageId: string, generation: number): WorkerLineagePaths {
-  if (!SAFE_LINEAGE_ID.test(lineageId)) throw new Error("Pi Agent Swarm lineage id is invalid");
-  if (!Number.isInteger(generation) || generation < 1) throw new Error("Pi Agent Swarm lineage generation is invalid");
+export function buildLineagePaths(
+  projectRoot: string,
+  namespace: "lineages" | "leader-lineages",
+  lineageId: string,
+  generation: number,
+  label: string,
+): { root: string; lineageDirectory: string; lineagePath: string; handoffPath: string } {
+  if (!SAFE_LINEAGE_ID.test(lineageId)) throw new Error(`Pi Agent Swarm ${label} id is invalid`);
+  if (!Number.isInteger(generation) || generation < 1) throw new Error(`Pi Agent Swarm ${label} generation is invalid`);
   const root = resolve(projectRoot);
   const storageRoot = resolve(root, WORKER_RECYCLING_DIRECTORY);
-  if (storageRoot !== root && !storageRoot.startsWith(`${root}${sep}`)) {
-    throw new Error("Pi Agent Swarm lineage storage escapes the project root");
-  }
-  const lineageDirectory = join(storageRoot, "lineages", lineageId);
+  if (!isWithin(root, storageRoot)) throw new Error(`Pi Agent Swarm ${label} storage escapes the project root`);
+  const lineageDirectory = join(storageRoot, namespace, lineageId);
   return {
     root: storageRoot,
     lineageDirectory,
     lineagePath: join(lineageDirectory, "lineage.json"),
     handoffPath: join(lineageDirectory, "generations", `${String(generation).padStart(4, "0")}-handoff.md`),
-    artifactsDirectory: join(storageRoot, "artifacts", lineageId, String(generation).padStart(4, "0")),
+  };
+}
+
+export function workerLineagePaths(projectRoot: string, lineageId: string, generation: number): WorkerLineagePaths {
+  const base = buildLineagePaths(projectRoot, "lineages", lineageId, generation, "lineage");
+  return {
+    ...base,
+    artifactsDirectory: join(base.root, "artifacts", lineageId, String(generation).padStart(4, "0")),
   };
 }
 
@@ -315,9 +329,7 @@ export function parseStructuredHandoffHeader(markdown: string): StructuredHandof
   try {
     parsed = JSON.parse(rawJson);
   } catch (error) {
-    throw new Error(
-      `Pi Agent Swarm handoff structured header JSON is invalid: ${error instanceof Error ? error.message : String(error)}`,
-    );
+    throw new Error(`Pi Agent Swarm handoff structured header JSON is invalid: ${errorMessage(error)}`);
   }
   return validateStructuredHandoffHeader(parsed);
 }
@@ -327,17 +339,22 @@ export async function verifyHandoffEvidence(
   evidence: readonly HandoffEvidenceRef[],
   extraAllowedDirs: readonly string[] = [],
 ): Promise<void> {
-  const root = resolve(projectRoot);
-  const allowedRoots = [root, ...extraAllowedDirs.map((d) => resolve(d))];
+  const root = await realpath(resolve(projectRoot)).catch(() => resolve(projectRoot));
+  const allowedRoots = [root];
+  for (const dir of extraAllowedDirs) {
+    allowedRoots.push(await realpath(resolve(dir)).catch(() => resolve(dir)));
+  }
   for (const item of evidence) {
     if (item.type === "command") continue;
     const candidate = resolve(root, item.ref);
-    if (!allowedRoots.some((allowed) => isWithin(allowed, candidate))) {
+    // Resolve symlinks so a project-internal symlink cannot read a file outside the allowed roots.
+    const realCandidate = await realpath(candidate).catch(() => candidate);
+    if (!allowedRoots.some((allowed) => isWithin(allowed, realCandidate))) {
       throw new Error(`Pi Agent Swarm handoff evidence ref "${item.ref}" escapes allowed project roots`);
     }
     let info: Awaited<ReturnType<typeof stat>>;
     try {
-      info = await stat(candidate);
+      info = await stat(realCandidate);
     } catch {
       throw new Error(`Pi Agent Swarm handoff evidence ref does not exist on disk: "${item.ref}"`);
     }
@@ -345,7 +362,7 @@ export async function verifyHandoffEvidence(
       throw new Error(`Pi Agent Swarm handoff evidence ref is not a regular file: "${item.ref}"`);
     }
     if (item.hash) {
-      const actual = await computeFileSha256(candidate);
+      const actual = await computeFileSha256(realCandidate);
       if (actual !== item.hash.toLowerCase()) {
         throw new Error(
           `Pi Agent Swarm handoff evidence hash mismatch for "${item.ref}": expected ${item.hash}, got ${actual}`,
@@ -411,12 +428,7 @@ export async function updateWorkerLineage(
     lineageId,
     async () => {
       const existing = await readWorkerLineage(projectRoot, lineageId);
-      if (expected.generation !== undefined && existing.currentGeneration !== expected.generation) {
-        throw new Error("Pi Agent Swarm worker lineage generation was superseded");
-      }
-      if (expected.state !== undefined && existing.state !== expected.state) {
-        throw new Error("Pi Agent Swarm worker lineage state changed before its update");
-      }
+      assertExpectedLineage(existing, expected, "worker lineage");
       const updated = validateWorkerLineage(
         { ...existing, ...patch, lineageId, projectRoot: resolve(projectRoot), updatedAt: new Date().toISOString() },
         projectRoot,
@@ -443,11 +455,7 @@ export async function publishWorkerHandoff(options: {
   return withLineageLock(options.projectRoot, options.lineageId, async () => {
     validateHandoff(options.content);
     const root = resolve(options.projectRoot);
-    for (const artifact of options.content.artifacts) {
-      if (!isWithin(root, resolve(root, artifact))) {
-        throw new Error("Pi Agent Swarm handoff artifact is outside the project root");
-      }
-    }
+    assertHandoffArtifactPaths(options.content.artifacts, root, "handoff");
     if (options.content.structuredHeader) {
       const validHeader = validateStructuredHandoffHeader(options.content.structuredHeader);
       await verifyHandoffEvidence(root, validHeader.evidence, options.launch.readableDirs ?? []);
@@ -458,6 +466,9 @@ export async function publishWorkerHandoff(options: {
       existing &&
       (existing.currentGeneration > options.generation ||
         existing.state === "replacing" ||
+        existing.state === "completed" ||
+        existing.state === "retired" ||
+        existing.state === "failed" ||
         (existing.state === "working" && existing.currentHandoffPath !== paths.handoffPath))
     ) {
       throw new Error("Pi Agent Swarm handoff was superseded by a newer generation");
@@ -557,8 +568,39 @@ async function readWorkerLineageOptional(projectRoot: string, lineageId: string)
   try {
     return await readWorkerLineage(projectRoot, lineageId);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    if (isMissingError(error)) return undefined;
     throw error;
+  }
+}
+
+export function assertExpectedLineage(
+  lineage: { currentGeneration: number; state: string },
+  expected: { generation?: number; state?: string },
+  label: string,
+): void {
+  if (expected.generation !== undefined && lineage.currentGeneration !== expected.generation) {
+    throw new Error(`Pi Agent Swarm ${label} generation was superseded`);
+  }
+  if (expected.state !== undefined && lineage.state !== expected.state) {
+    throw new Error(`Pi Agent Swarm ${label} state changed before its update`);
+  }
+}
+
+export function assertHandoffArtifactPaths(artifacts: readonly string[], projectRoot: string, label: string): void {
+  const root = resolve(projectRoot);
+  for (const artifact of artifacts) {
+    if (!isWithin(root, resolve(root, artifact))) {
+      throw new Error(`Pi Agent Swarm ${label} artifact is outside the project root`);
+    }
+  }
+}
+
+export function assertLineageHandoffPath(lineageDirectory: string, candidate: unknown, label: string): void {
+  if (typeof candidate !== "string") throw new Error(`Pi Agent Swarm ${label} handoff path is invalid`);
+  const handoffPath = resolve(candidate);
+  const generations = join(lineageDirectory, "generations");
+  if (!isWithin(generations, handoffPath) || !/^\d{4}-handoff\.md$/u.test(handoffPath.slice(generations.length + 1))) {
+    throw new Error(`Pi Agent Swarm ${label} handoff path is invalid`);
   }
 }
 
@@ -669,14 +711,11 @@ function validateWorkerLineage(value: unknown, projectRoot: string, lineageId: s
     throw new Error("Pi Agent Swarm worker lineage launch readableDirs is invalid");
   }
   if (lineage.currentHandoffPath !== undefined) {
-    const handoffPath = resolve(String(lineage.currentHandoffPath));
-    const generations = join(workerLineagePaths(projectRoot, lineageId, 1).lineageDirectory, "generations");
-    if (
-      !isWithin(generations, handoffPath) ||
-      !/^\d{4}-handoff\.md$/u.test(handoffPath.slice(generations.length + 1))
-    ) {
-      throw new Error("Pi Agent Swarm worker lineage handoff path is invalid");
-    }
+    assertLineageHandoffPath(
+      workerLineagePaths(projectRoot, lineageId, 1).lineageDirectory,
+      String(lineage.currentHandoffPath),
+      "worker lineage",
+    );
   }
   for (const key of ["workerSessionId", "successorSessionId", "leaderSessionId"] as const) {
     if (typeof lineage[key] !== "string" || Buffer.byteLength(lineage[key], "utf8") > 256) {
@@ -697,22 +736,17 @@ export async function atomicJson(path: string, value: unknown, label = "worker l
 }
 
 export async function atomicText(path: string, content: string): Promise<void> {
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  const temporary = `${path}.tmp-${process.pid}-${randomBytes(8).toString("hex")}`;
-  await writeFile(temporary, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
-  try {
-    await rename(temporary, path);
-  } catch (error) {
-    const { rm } = await import("node:fs/promises");
-    await rm(temporary, { force: true }).catch(() => undefined);
-    throw error;
-  }
+  await writeFileAtomic(path, content, { mkdir: true });
 }
 
-function record(value: unknown, label: string): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value))
-    throw new Error(`Pi Agent Swarm ${label} must be an object`);
-  return value as Record<string, unknown>;
+export function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return isRecord(value) ? value : undefined;
+}
+
+export function record(value: unknown, label: string): Record<string, unknown> {
+  const result = asRecord(value);
+  if (!result) throw new Error(`Pi Agent Swarm ${label} must be an object`);
+  return result;
 }
 
 function assertKeys(value: Record<string, unknown>, allowed: string[], label: string): void {

@@ -51,6 +51,8 @@ function stripAnsi(text: string): string {
   return text.replace(/\x1b\[[0-9;]*m/g, "");
 }
 
+const MOCK_CLOCK_MS = Date.parse("2026-12-06T06:30:00.000Z");
+
 const VALID_HANDOFF = {
   originalObjective: "Continue the CVS2 decomp milestone cleanly across generations.",
   currentState: "G6 reached a clean boundary after verifying live artifacts.",
@@ -189,7 +191,7 @@ function createLeaderHarness(options: {
     realpath: async (value) => value,
     isDirectory: async () => true,
     isFile: async () => true,
-    now: () => Date.parse("2026-12-06T06:30:00.000Z"),
+    now: () => MOCK_CLOCK_MS,
     randomId: (prefix) => `${prefix}_${++idSeq}`,
     sleep: async () => undefined,
     launchTimeoutMs: 5_000,
@@ -371,7 +373,7 @@ describe("leader runtime budget override & expansion E2E", () => {
 
     // Ledger records expansion without forbidden keys
     await harness.controller.flushLedger();
-    const ledgerPath = ledgerFilePathForDate(cwd, new Date());
+    const ledgerPath = ledgerFilePathForDate(cwd, new Date(MOCK_CLOCK_MS));
     const ledgerLines = (await readFile(ledgerPath, "utf8"))
       .trim()
       .split("\n")

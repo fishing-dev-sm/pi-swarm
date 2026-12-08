@@ -8,107 +8,40 @@
  * are hard-blocked.
  */
 
+import { isRecord } from "./internal-utils.js";
+
 export const LEADER_NO_MISSION_ANCHOR_CUSTOM_TYPE = "pi-agent-swarm:leader-no-mission-anchor";
 
-const LEADER_BLOCKED_WRITE_TOOLS = new Set([
-  "edit",
-  "write",
-  "edit_file",
-  "write_file",
-  "patch",
-  "delete",
-  "notebook_edit",
-]);
+const wordsSet = (list: string): ReadonlySet<string> => new Set(list.split(" "));
 
-const LEADER_SAFE_READONLY_COMMANDS = new Set([
-  "cd",
-  "pwd",
-  "ls",
-  "dir",
-  "tree",
-  "cat",
-  "head",
-  "tail",
-  "wc",
-  "stat",
-  "file",
-  "du",
-  "df",
-  "realpath",
-  "readlink",
-  "dirname",
-  "basename",
-  "sort",
-  "uniq",
-  "cut",
-  "tr",
-  "diff",
-  "cmp",
-  "comm",
-  "md5sum",
-  "sha1sum",
-  "sha256sum",
-  "sha512sum",
-  "cksum",
-  "strings",
-  "hexdump",
-  "xxd",
-  "od",
-  "rg",
-  "grep",
-  "egrep",
-  "fgrep",
-  "jq",
-  "zipinfo",
-  "lsblk",
-  "uname",
-  "which",
-  "type",
-  "test",
-  "[",
-  "true",
-  "false",
-  "echo",
-  "printf",
-]);
+export const WRITE_TOOL_ALIASES: ReadonlySet<string> = wordsSet(
+  "edit write edit_file write_file patch apply_patch delete delete_file remove remove_file create_file move_file copy_file mkdir notebook_edit",
+);
 
-const LEADER_SAFE_GIT_SUBCOMMANDS = new Set([
-  "status",
-  "diff",
-  "log",
-  "show",
-  "ls-files",
-  "ls-tree",
-  "rev-parse",
-  "rev-list",
-  "describe",
-  "blame",
-  "grep",
-  "cat-file",
-  "shortlog",
-  "merge-base",
-  "name-rev",
-  "for-each-ref",
-  "show-ref",
-  "count-objects",
-  "diff-tree",
-  "diff-index",
-  "diff-files",
-]);
+export const EXECUTE_TOOL_ALIASES: ReadonlySet<string> = wordsSet(
+  "bash shell run_command exec execute command terminal",
+);
 
-const SAFE_ENV_ASSIGN_RE = /^(?:LANG|LC_[A-Z0-9_]+|TZ|NO_COLOR|CLICOLOR|PAGER)=/u;
+const LEADER_SAFE_READONLY_COMMANDS = wordsSet(
+  "cd pwd ls dir tree cat head tail wc stat file du df realpath readlink dirname basename sort uniq cut tr diff cmp comm md5sum sha1sum sha256sum sha512sum cksum strings hexdump xxd od rg grep egrep fgrep jq zipinfo lsblk uname which type test [ true false echo printf",
+);
 
-const FIND_FORBIDDEN_FLAGS = new Set([
-  "-exec",
-  "-execdir",
-  "-ok",
-  "-okdir",
-  "-delete",
-  "-fprint",
-  "-fprint0",
-  "-fprintf",
-  "-fls",
-]);
+const LEADER_SAFE_GIT_SUBCOMMANDS = wordsSet(
+  "status diff log show ls-files ls-tree rev-parse rev-list describe blame grep cat-file shortlog merge-base name-rev for-each-ref show-ref count-objects diff-tree diff-index diff-files",
+);
+
+const GIT_BRANCH_ALLOWED_FLAGS = wordsSet(
+  "-a --all -r --remotes -l --list -v -vv --verbose --show-current --no-color --color",
+);
+const GIT_TAG_FORBIDDEN_FLAGS = wordsSet("-d --delete -a -s -f --force -m");
+const FIND_FORBIDDEN_FLAGS = wordsSet("-exec -execdir -ok -okdir -delete -fprint -fprint0 -fprintf -fls");
+const UNSAFE_SHELL_CHARS = wordsSet("( ) { } ` < >");
+const WORD_BREAK_CHARS = wordsSet(" \t ; | &");
+const SAFE_ENV_ASSIGN_RE = /^(?:LANG|LC_[A-Z0-9_]+|TZ|NO_COLOR|CLICOLOR)=/u;
+
+function hasOptWithValue(arg: string, prefixes: readonly string[]): boolean {
+  return prefixes.some((flag) => arg === flag || arg.startsWith(`${flag}=`));
+}
 
 type ShellToken = { kind: "word"; value: string } | { kind: "sep"; value: "&&" | "||" | ";" | "|" };
 
@@ -125,41 +58,20 @@ function tokenizeSafeReadOnlyShell(commandLine: string): ShellToken[] | undefine
     const ch = commandLine[i];
     const next = commandLine[i + 1] ?? "";
 
-    if (ch === "(" || ch === ")" || ch === "{" || ch === "}" || ch === "`" || ch === "<" || ch === ">") {
-      return undefined;
-    }
+    if (UNSAFE_SHELL_CHARS.has(ch)) return undefined;
 
     if (ch === "2" && next === ">") {
-      const rest = commandLine.slice(i);
-      const safeStderr = /^2>(?:&1|\s*\/dev\/null)(?=$|[\s;|&])/u.exec(rest);
+      const safeStderr = /^2>(?:&1|\s*\/dev\/null)(?=$|[\s;|&])/u.exec(commandLine.slice(i));
       if (!safeStderr) return undefined;
       i += safeStderr[0].length;
       continue;
     }
 
-    if (ch === "&") {
-      if (next === "&") {
-        tokens.push({ kind: "sep", value: "&&" });
-        i += 2;
-        continue;
-      }
-      return undefined;
-    }
-
-    if (ch === "|") {
-      if (next === "|") {
-        tokens.push({ kind: "sep", value: "||" });
-        i += 2;
-      } else {
-        tokens.push({ kind: "sep", value: "|" });
-        i += 1;
-      }
-      continue;
-    }
-
-    if (ch === ";") {
-      tokens.push({ kind: "sep", value: ";" });
-      i += 1;
+    if (ch === "&" || ch === "|" || ch === ";") {
+      if (ch === "&" && next !== "&") return undefined;
+      const value = ch === ";" ? ";" : next === ch ? (`${ch}${ch}` as "&&" | "||") : "|";
+      tokens.push({ kind: "sep", value });
+      i += value.length;
       continue;
     }
 
@@ -168,10 +80,8 @@ function tokenizeSafeReadOnlyShell(commandLine: string): ShellToken[] | undefine
     let word = "";
     while (i < n) {
       const c = commandLine[i];
-      if (c === " " || c === "\t" || c === ";" || c === "|" || c === "&") break;
-      if (c === "(" || c === ")" || c === "{" || c === "}" || c === "`" || c === "<" || c === ">") {
-        return undefined;
-      }
+      if (c === " " || WORD_BREAK_CHARS.has(c)) break;
+      if (UNSAFE_SHELL_CHARS.has(c)) return undefined;
       if (c === "'") {
         i += 1;
         let closed = false;
@@ -257,38 +167,25 @@ function isReadOnlyGitArgs(args: readonly string[]): boolean {
   if (!sub) return false;
   const rest = args.slice(idx + 1);
   if (LEADER_SAFE_GIT_SUBCOMMANDS.has(sub)) {
-    if (rest.some((a) => a === "--output" || a.startsWith("--output=") || a === "--ext-diff")) {
-      return false;
-    }
-    return true;
+    return !rest.some(
+      (a) =>
+        a === "--ext-diff" ||
+        a.startsWith("-O") ||
+        hasOptWithValue(a, ["--output", "--open-files-in-pager", "--config-env"]),
+    );
   }
   if (sub === "branch") {
-    const allowed = new Set([
-      "-a",
-      "--all",
-      "-r",
-      "--remotes",
-      "-l",
-      "--list",
-      "-v",
-      "-vv",
-      "--verbose",
-      "--show-current",
-      "--no-color",
-      "--color",
-    ]);
-    return rest.length === 0 || rest.every((a) => allowed.has(a));
+    return rest.length === 0 || rest.every((a) => GIT_BRANCH_ALLOWED_FLAGS.has(a));
   }
   if (sub === "tag") {
     if (rest.length === 0) return true;
-    const hasList = rest.some((a) => a === "-l" || a === "--list");
-    const forbidden = rest.some(
-      (a) => a === "-d" || a === "--delete" || a === "-a" || a === "-s" || a === "-f" || a === "--force" || a === "-m",
-    );
-    return hasList && !forbidden;
+    return rest.some((a) => a === "-l" || a === "--list") && !rest.some((a) => GIT_TAG_FORBIDDEN_FLAGS.has(a));
   }
   return false;
 }
+
+const TAR_UNSAFE_FLAGS = wordsSet("-x --extract --get -c --create -r --append -u --update --delete -I");
+const TAR_UNSAFE_OPTS = ["--to-command", "--checkpoint-action", "--use-compress-program", "--rsh-command"] as const;
 
 function isReadOnlySimpleCommand(words: readonly string[]): boolean {
   let idx = 0;
@@ -296,50 +193,38 @@ function isReadOnlySimpleCommand(words: readonly string[]): boolean {
     if (!SAFE_ENV_ASSIGN_RE.test(words[idx])) return false;
     idx += 1;
   }
-  const cmdWord = words[idx];
-  if (!cmdWord) return false;
-  const cmd = normalizeSafeCommandName(cmdWord);
+  const cmd = words[idx] ? normalizeSafeCommandName(words[idx]) : undefined;
   if (!cmd) return false;
   const args = words.slice(idx + 1);
 
   if (cmd === "find") return !args.some((a) => FIND_FORBIDDEN_FLAGS.has(a));
   if (cmd === "git") return isReadOnlyGitArgs(args);
   if (cmd === "unzip") {
-    const hasReadFlag = args.some(
-      (a) => a === "-l" || a === "-Z" || a === "-t" || a === "-p" || /^-[lZtpqv]+$/u.test(a),
+    return (
+      args.some((a) => /^-[lZtpqv]+$/u.test(a) && /[lZtp]/u.test(a)) &&
+      !args.some((a) => a === "-o" || a === "-u" || a === "-f" || a === "-n" || a.startsWith("-d"))
     );
-    const hasWriteFlag = args.some(
-      (a) => a === "-d" || a === "-o" || a === "-u" || a === "-f" || a === "-n" || a.startsWith("-d"),
-    );
-    return hasReadFlag && !hasWriteFlag;
   }
   if (cmd === "tar") {
     const hasList = args.some((a) => a === "-t" || a === "--list" || (/^-[A-Za-z]+$/u.test(a) && a.includes("t")));
     const hasUnsafe = args.some(
       (a) =>
-        a === "-x" ||
-        a === "--extract" ||
-        a === "--get" ||
-        a === "-c" ||
-        a === "--create" ||
-        a === "-r" ||
-        a === "--append" ||
-        a === "-u" ||
-        a === "--update" ||
-        a === "--delete" ||
-        a === "--to-command" ||
-        a.startsWith("--to-command=") ||
-        a === "--checkpoint-action" ||
-        a.startsWith("--checkpoint-action=") ||
-        (/^-[A-Za-z]+$/u.test(a) && /[xcru]/u.test(a)),
+        TAR_UNSAFE_FLAGS.has(a) ||
+        hasOptWithValue(a, TAR_UNSAFE_OPTS) ||
+        (/^-[A-Za-z]+$/u.test(a) && /[xcruI]/u.test(a)),
     );
     return hasList && !hasUnsafe;
   }
   if (cmd === "sort") {
-    return !args.some((a) => a === "-o" || a.startsWith("-o") || a === "--output" || a.startsWith("--output="));
+    return !args.some(
+      (a) => a.startsWith("-o") || /^-[A-Za-z]*o/u.test(a) || hasOptWithValue(a, ["--output", "--compress-program"]),
+    );
   }
   if (cmd === "tail") {
-    return !args.some((a) => a === "-f" || a === "-F" || a === "--follow" || a.startsWith("--follow="));
+    return !args.some((a) => /^-[A-Za-z]*[fF]/u.test(a) || hasOptWithValue(a, ["--follow"]));
+  }
+  if (cmd === "rg") {
+    return !args.some((a) => hasOptWithValue(a, ["--pre", "--pre-glob"]));
   }
   return LEADER_SAFE_READONLY_COMMANDS.has(cmd);
 }
@@ -364,10 +249,9 @@ export function isLeaderSafeReadOnlyBashCommand(commandLine: string): boolean {
 }
 
 function extractBashCommand(input: unknown): string | undefined {
-  if (!input || typeof input !== "object" || Array.isArray(input)) return undefined;
-  const rec = input as Record<string, unknown>;
+  if (!isRecord(input)) return undefined;
   for (const key of ["command", "CommandLine", "command_line", "commandLine", "cmd"]) {
-    if (typeof rec[key] === "string") return rec[key];
+    if (typeof input[key] === "string") return input[key];
   }
   return undefined;
 }
@@ -377,7 +261,7 @@ export function evaluateLeaderToolCallGuard(
   input: unknown,
 ): { block: true; reason: string } | undefined {
   const normalized = toolName.trim().toLowerCase();
-  if (LEADER_BLOCKED_WRITE_TOOLS.has(normalized)) {
+  if (WRITE_TOOL_ALIASES.has(normalized)) {
     return {
       block: true,
       reason: `Tool "${toolName}" is disabled in active Swarm LEADER mode: LEADER orchestrates only and must not edit/write code directly. Start a mission via session_bus(action="mission", missionAction="start", ...) and spawn an implementer worker (followed by an independent read-only reviewer for verification).`,

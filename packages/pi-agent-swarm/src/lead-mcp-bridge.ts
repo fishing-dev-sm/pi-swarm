@@ -4,6 +4,7 @@ import { createConnection, createServer, type Server, type Socket } from "node:n
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { WorkerHandoffContent, WorkerTaskStatus } from "./context-recycling.js";
+import { errorMessage, isRecord } from "./internal-utils.js";
 import type { LeaderBudgetOverrideInput, LeaderHandoffContent } from "./leader-recycling.js";
 import type { SwarmRole } from "./profiles.js";
 import { defaultRuntimeBaseDirectory } from "./runtime-directory.js";
@@ -18,6 +19,7 @@ import type {
 
 export const LEAD_MCP_SERVER_NAME = "swarm-lead";
 const LEAD_MCP_SOCKET_RE = /^lmcp-[a-f0-9]{16}\.sock$/u;
+const MAX_MCP_LINE_BUFFER_BYTES = 1_024 * 1024;
 
 /**
  * Safely prune stale `lmcp-*.sock` files whose owning Pi process has exited
@@ -124,6 +126,28 @@ interface JsonRpcRequest {
   params?: Record<string, unknown>;
 }
 
+const LEAD_HANDOFF_STRING_FIELDS = [
+  "originalObjective",
+  "currentState",
+  "completedWork",
+  "remainingWork",
+  "modifiedFiles",
+  "verification",
+  "decisions",
+  "blocker",
+  "nextAction",
+] as const;
+
+const BUDGET_OVERRIDE_PROPERTIES = {
+  addGenerations: { type: "integer" },
+  maxGenerations: { type: "integer" },
+  maxReplacements: { type: "integer" },
+  unlimited: { type: "boolean" },
+  userAuthorizedUnlimited: { type: "boolean" },
+  userAuthorization: { type: "string" },
+  reason: { type: "string" },
+} as const;
+
 const LEAD_MCP_TOOLS = [
   {
     name: "swarm_activate",
@@ -208,13 +232,7 @@ const LEAD_MCP_TOOLS = [
         outcome: { type: "string", enum: ["achieved", "with_residuals"] },
         residuals: { type: "array", items: { type: "string" } },
         budgetAction: { type: "string", enum: ["status", "expand"] },
-        addGenerations: { type: "integer" },
-        maxGenerations: { type: "integer" },
-        maxReplacements: { type: "integer" },
-        unlimited: { type: "boolean" },
-        userAuthorizedUnlimited: { type: "boolean" },
-        userAuthorization: { type: "string" },
-        reason: { type: "string" },
+        ...BUDGET_OVERRIDE_PROPERTIES,
       },
       required: ["action"],
       additionalProperties: false,
@@ -227,43 +245,16 @@ const LEAD_MCP_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        originalObjective: { type: "string" },
-        currentState: { type: "string" },
-        completedWork: { type: "string" },
-        remainingWork: { type: "string" },
-        modifiedFiles: { type: "string" },
-        verification: { type: "string" },
-        decisions: { type: "string" },
-        blocker: { type: "string" },
-        nextAction: { type: "string" },
+        ...Object.fromEntries(LEAD_HANDOFF_STRING_FIELDS.map((field) => [field, { type: "string" }])),
         artifacts: { type: "array", items: { type: "string" } },
         budgetOverride: {
           type: "object",
-          properties: {
-            addGenerations: { type: "integer" },
-            maxGenerations: { type: "integer" },
-            maxReplacements: { type: "integer" },
-            unlimited: { type: "boolean" },
-            userAuthorizedUnlimited: { type: "boolean" },
-            userAuthorization: { type: "string" },
-            reason: { type: "string" },
-          },
+          properties: BUDGET_OVERRIDE_PROPERTIES,
           required: ["reason"],
           additionalProperties: false,
         },
       },
-      required: [
-        "originalObjective",
-        "currentState",
-        "completedWork",
-        "remainingWork",
-        "modifiedFiles",
-        "verification",
-        "decisions",
-        "blocker",
-        "nextAction",
-        "artifacts",
-      ],
+      required: [...LEAD_HANDOFF_STRING_FIELDS, "artifacts"],
       additionalProperties: false,
     },
   },
@@ -438,6 +429,10 @@ export class LeadMcpBridge {
 
     socket.on("data", (chunk: string) => {
       buffer += chunk;
+      if (Buffer.byteLength(buffer, "utf8") > MAX_MCP_LINE_BUFFER_BYTES) {
+        socket.destroy();
+        return;
+      }
       let newlineIdx = buffer.indexOf("\n");
       while (newlineIdx >= 0) {
         const line = buffer.slice(0, newlineIdx).trim();
@@ -447,7 +442,12 @@ export class LeadMcpBridge {
 
         let parsed: Record<string, unknown>;
         try {
-          parsed = JSON.parse(line) as Record<string, unknown>;
+          const raw = JSON.parse(line) as unknown;
+          if (!isRecord(raw)) {
+            socket.destroy();
+            return;
+          }
+          parsed = raw;
         } catch {
           socket.destroy();
           return;
@@ -465,11 +465,16 @@ export class LeadMcpBridge {
           continue;
         }
 
-        void this.dispatchRpc(parsed as JsonRpcRequest).then((response) => {
-          if (response && !socket.destroyed) {
-            socket.write(`${JSON.stringify(response)}\n`);
-          }
-        });
+        void this.dispatchRpc(parsed as JsonRpcRequest)
+          .then((response) => {
+            if (response && !socket.destroyed) {
+              socket.write(`${JSON.stringify(response)}\n`);
+            }
+          })
+          .catch(() => {
+            // A rejected dispatch must never surface as an unhandled promise rejection.
+            if (!socket.destroyed) socket.destroy();
+          });
       }
     });
 
@@ -481,79 +486,39 @@ export class LeadMcpBridge {
     });
   }
 
-  private async dispatchRpc(request: JsonRpcRequest): Promise<Record<string, unknown> | undefined> {
+  private async dispatchRpc(rawRequest: unknown): Promise<Record<string, unknown> | undefined> {
+    if (!isRecord(rawRequest)) {
+      return jsonRpcError(null, -32600, "Invalid Request");
+    }
+    const request = rawRequest as JsonRpcRequest;
     const hasId = Object.hasOwn(request, "id") && request.id !== undefined;
-    const id = request.id;
+    const id = request.id ?? null;
     const method = request.method;
-    if (!method) return undefined;
+    if (!method || !hasId || method.startsWith("notifications/")) return undefined;
 
-    // JSON-RPC 2.0 notifications omit `id` and MUST NOT receive a response
-    // (e.g., `notifications/initialized`, `notifications/roots/list_changed`, `notifications/cancelled`).
-    if (!hasId || method.startsWith("notifications/")) {
-      return undefined;
-    }
-
-    if (method === "ping") {
-      return {
-        jsonrpc: "2.0",
-        id: id ?? null,
-        result: {},
-      };
-    }
-
+    if (method === "ping") return jsonRpcResult(id, {});
     if (method === "initialize") {
-      return {
-        jsonrpc: "2.0",
-        id: id ?? null,
-        result: {
-          protocolVersion: "2024-11-05",
-          capabilities: { tools: {} },
-          serverInfo: { name: LEAD_MCP_SERVER_NAME, version: "1.0.0" },
-        },
-      };
+      return jsonRpcResult(id, {
+        protocolVersion: "2024-11-05",
+        capabilities: { tools: {} },
+        serverInfo: { name: LEAD_MCP_SERVER_NAME, version: "1.0.0" },
+      });
     }
-
-    if (method === "tools/list") {
-      return {
-        jsonrpc: "2.0",
-        id: id ?? null,
-        result: { tools: this.buildToolList() },
-      };
-    }
+    if (method === "tools/list") return jsonRpcResult(id, { tools: this.buildToolList() });
 
     if (method === "tools/call") {
       const params = request.params ?? {};
       const toolName = typeof params.name === "string" ? params.name : "";
-      const args =
-        params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
-          ? (params.arguments as Record<string, unknown>)
-          : {};
+      const args = isRecord(params.arguments) ? params.arguments : {};
       try {
         const result = await this.executeTool(toolName, args);
-        return {
-          jsonrpc: "2.0",
-          id: id ?? null,
-          result: {
-            content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
-          },
-        };
+        return jsonRpcResult(id, { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] });
       } catch (error) {
-        return {
-          jsonrpc: "2.0",
-          id: id ?? null,
-          result: {
-            isError: true,
-            content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }],
-          },
-        };
+        return jsonRpcResult(id, { isError: true, content: [{ type: "text", text: errorMessage(error) }] });
       }
     }
 
-    return {
-      jsonrpc: "2.0",
-      id: id ?? null,
-      error: { code: -32601, message: `Method not found: ${method}` },
-    };
+    return jsonRpcError(id, -32601, `Method not found: ${method}`);
   }
 
   private buildToolList(): readonly Record<string, unknown>[] {
@@ -629,15 +594,15 @@ export class LeadMcpBridge {
           }
           return this.actions.leaderBudget(ctx, {
             budgetAction,
-            ...(typeof args.addGenerations === "number" ? { addGenerations: args.addGenerations } : {}),
-            ...(typeof args.maxGenerations === "number" ? { maxGenerations: args.maxGenerations } : {}),
-            ...(typeof args.maxReplacements === "number" ? { maxReplacements: args.maxReplacements } : {}),
-            ...(typeof args.unlimited === "boolean" ? { unlimited: args.unlimited } : {}),
-            ...(typeof args.userAuthorizedUnlimited === "boolean"
-              ? { userAuthorizedUnlimited: args.userAuthorizedUnlimited }
-              : {}),
-            ...(typeof args.userAuthorization === "string" ? { userAuthorization: args.userAuthorization } : {}),
-            ...(typeof args.reason === "string" ? { reason: args.reason } : {}),
+            ...pickTyped(args, {
+              addGenerations: "number",
+              maxGenerations: "number",
+              maxReplacements: "number",
+              unlimited: "boolean",
+              userAuthorizedUnlimited: "boolean",
+              userAuthorization: "string",
+              reason: "string",
+            }),
           });
         }
         if (action === "mission") {
@@ -646,36 +611,33 @@ export class LeadMcpBridge {
           if (missionAction !== "start" && missionAction !== "complete" && missionAction !== "status") {
             throw new Error('swarm_bus mission requires missionAction ("start" | "complete" | "status")');
           }
+          const residuals = filterStrings(args.residuals);
           return this.actions.mission(ctx, {
             missionAction,
-            ...(typeof args.firstPrinciples === "string" ? { firstPrinciples: args.firstPrinciples } : {}),
-            ...(typeof args.acceptanceCriteria === "string" ? { acceptanceCriteria: args.acceptanceCriteria } : {}),
-            ...(typeof args.constraints === "string" ? { constraints: args.constraints } : {}),
-            ...(typeof args.estimatedMinutes === "number" ? { estimatedMinutes: args.estimatedMinutes } : {}),
-            ...(typeof args.summary === "string" ? { summary: args.summary } : {}),
+            ...pickTyped(args, {
+              firstPrinciples: "string",
+              acceptanceCriteria: "string",
+              constraints: "string",
+              estimatedMinutes: "number",
+              summary: "string",
+            }),
             ...(args.outcome === "achieved" || args.outcome === "with_residuals" ? { outcome: args.outcome } : {}),
-            ...(Array.isArray(args.residuals)
-              ? { residuals: args.residuals.filter((r): r is string => typeof r === "string") }
-              : {}),
+            ...(residuals !== undefined ? { residuals } : {}),
           });
         }
         if (action === "shutdown") {
-          if (typeof args.targetSessionId !== "string" || !args.targetSessionId) {
-            throw new Error("swarm_bus shutdown requires targetSessionId");
-          }
-          return this.actions.shutdownPeer(ctx, args.targetSessionId);
+          return this.actions.shutdownPeer(
+            ctx,
+            requireString(args.targetSessionId, "swarm_bus shutdown", "targetSessionId"),
+          );
         }
         if (action === "send" || action === "reply") {
-          if (typeof args.targetSessionId !== "string" || !args.targetSessionId) {
-            throw new Error(`swarm_bus ${action} requires targetSessionId`);
-          }
-          if (typeof args.message !== "string" || !args.message) {
-            throw new Error(`swarm_bus ${action} requires message`);
-          }
+          const targetSessionId = requireString(args.targetSessionId, `swarm_bus ${action}`, "targetSessionId");
+          const text = requireString(args.message, `swarm_bus ${action}`, "message");
           const mode = action === "reply" ? "reply" : args.mode === "request" ? "request" : "notify";
           return this.actions.send(ctx, {
-            targetSessionId: args.targetSessionId,
-            text: args.message,
+            targetSessionId,
+            text,
             mode,
             ...(typeof args.replyTo === "string" ? { replyTo: args.replyTo } : {}),
             ...(args.taskStatus === "working" || args.taskStatus === "completed"
@@ -697,4 +659,32 @@ export class LeadMcpBridge {
         throw new Error(`Unknown swarm-lead MCP tool "${name}"`);
     }
   }
+}
+
+function jsonRpcResult(id: string | number | null, result: Record<string, unknown>): Record<string, unknown> {
+  return { jsonrpc: "2.0", id, result };
+}
+
+function jsonRpcError(id: string | number | null, code: number, message: string): Record<string, unknown> {
+  return { jsonrpc: "2.0", id, error: { code, message } };
+}
+
+function requireString(value: unknown, scope: string, field: string): string {
+  if (typeof value !== "string" || !value) throw new Error(`${scope} requires ${field}`);
+  return value;
+}
+
+function filterStrings(value: unknown): string[] | undefined {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : undefined;
+}
+
+function pickTyped(
+  args: Record<string, unknown>,
+  spec: Record<string, "string" | "number" | "boolean">,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, expected] of Object.entries(spec)) {
+    if (typeof args[key] === expected) out[key] = args[key];
+  }
+  return out;
 }

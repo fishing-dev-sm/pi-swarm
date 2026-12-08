@@ -1,5 +1,6 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { TextDecoder } from "node:util";
+import { isRecord } from "./internal-utils.js";
 
 export const SWARM_PROTOCOL_VERSION = 3;
 export const INVITE_PREFIX = "piagentswarm:v1:";
@@ -12,21 +13,35 @@ export const MAX_MESSAGE_LIFETIME_MS = 5 * 60_000;
 const GROUP_DOMAIN = "pi-agent-swarm/group/v1\0";
 const FRAME_MAC_DOMAIN = "pi-agent-swarm/frame/v2\0";
 const MANIFEST_MAC_DOMAIN = "pi-agent-swarm/manifest/v2\0";
-const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/u;
-const GROUP_ID = /^[a-f0-9]{32}$/u;
-const ENDPOINT_ID = /^[a-f0-9]{24}$/u;
 const BASE64URL_32_BYTES = /^[A-Za-z0-9_-]{43}$/u;
 const BASE64URL_MAC = /^[A-Za-z0-9_-]{43}$/u;
-const ACK_CODES = new Set<SwarmAckCode>([
-  "context_handoff",
-  "delivery_failed",
-  "kickoff_consumed",
-  "launch_mismatch",
-  "rate_limited",
-  "requests_disabled",
-  "shutdown_unauthorized",
-  "target_busy",
-]);
+const HEX_COLOR = /^#[0-9a-f]{6}$/u;
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+
+const keySet = (list: string): ReadonlySet<string> => new Set(list.split(" "));
+
+const ACK_CODES = new Set<SwarmAckCode>(
+  "context_handoff delivery_failed kickoff_consumed launch_mismatch rate_limited requests_disabled shutdown_unauthorized target_busy".split(
+    " ",
+  ) as SwarmAckCode[],
+);
+
+const MESSAGE_KEYS = keySet(
+  "expiresAt fromCwd fromName fromSessionId id issuedAt kind launchId mode replyTo text toSessionId",
+);
+const PEER_DESCRIPTION_KEYS = keySet(
+  "acceptsRequests color cwd endpointId launchId name pid protocolVersion sessionId",
+);
+const UNSIGNED_FRAME_KEYS = keySet(
+  "groupId issuedAt nonce payload requestId senderEndpointId senderSessionId targetEndpointId targetSessionId",
+);
+const SIGNED_FRAME_KEYS: ReadonlySet<string> = new Set([...UNSIGNED_FRAME_KEYS, "mac", "version"]);
+const DESCRIBE_PAYLOAD_KEYS = keySet("kind");
+const DESCRIPTION_PAYLOAD_KEYS = keySet("kind peer");
+const MESSAGE_PAYLOAD_KEYS = keySet("kickoffCapability kind message");
+const ACK_PAYLOAD_KEYS = keySet("code error kind retryAfterMs status");
+const UNSIGNED_MANIFEST_KEYS = keySet("endpointId groupId pid publishedAt sessionId socketName");
+const SIGNED_MANIFEST_KEYS: ReadonlySet<string> = new Set([...UNSIGNED_MANIFEST_KEYS, "mac", "version"]);
 
 export interface SwarmGroup {
   id: string;
@@ -195,7 +210,7 @@ export function verifySignedFrame(value: unknown, secret: Uint8Array, options: V
   const { mac, ...unsigned } = frame;
   const expected = keyedMac(FRAME_MAC_DOMAIN, unsigned, secret);
   if (!safeMacEqual(mac, expected)) throw new Error("Pi Agent Swarm frame authentication failed");
-  const replayKey = [frame.senderSessionId, frame.senderEndpointId, frame.requestId, frame.nonce].join(":");
+  const replayKey = `${frame.senderSessionId}:${frame.senderEndpointId}:${frame.requestId}:${frame.nonce}`;
   if (options.replay && !options.replay.accept(replayKey, now)) {
     throw new Error("Pi Agent Swarm frame was replayed");
   }
@@ -241,24 +256,7 @@ export function verifySignedEndpointManifest(
 
 export function validateMessage(value: unknown): SwarmMessage {
   if (!isRecord(value)) throw new Error("Pi Agent Swarm message must be an object");
-  assertExactKeys(
-    value,
-    [
-      "expiresAt",
-      "fromCwd",
-      "fromName",
-      "fromSessionId",
-      "id",
-      "issuedAt",
-      "kind",
-      "launchId",
-      "mode",
-      "replyTo",
-      "text",
-      "toSessionId",
-    ],
-    "message",
-  );
+  assertExactKeys(value, MESSAGE_KEYS, "message");
   const id = requiredId(value.id, "message id");
   const fromSessionId = requiredId(value.fromSessionId, "sender session id");
   const fromName = optionalBoundedString(value.fromName, "sender name", 200);
@@ -269,7 +267,7 @@ export function validateMessage(value: unknown): SwarmMessage {
     throw new Error("Pi Agent Swarm message mode is invalid");
   }
   if (typeof value.text !== "string") throw new Error("Pi Agent Swarm message text must be a string");
-  if (Buffer.byteLength(value.text, "utf8") > MAX_MESSAGE_BYTES) {
+  if (value.text.length * 4 > MAX_MESSAGE_BYTES && Buffer.byteLength(value.text, "utf8") > MAX_MESSAGE_BYTES) {
     throw new Error("Pi Agent Swarm message is too large");
   }
   const issuedAt = finiteInteger(value.issuedAt, "message issued time");
@@ -318,6 +316,11 @@ export function validateMessageTiming(message: SwarmMessage, now: number): void 
 
 export class ReplayWindow {
   private readonly entries = new Map<string, number>();
+  private queueKeys: string[] = [];
+  private queueExpiries: number[] = [];
+  private queueHead = 0;
+  private maxNow = Number.NEGATIVE_INFINITY;
+  private monotonic = true;
 
   constructor(
     private readonly capacity: number,
@@ -328,35 +331,87 @@ export class ReplayWindow {
   }
 
   accept(key: string, now: number): boolean {
-    if (this.has(key, now)) return false;
-    this.record(key, now);
+    const existing = this.entries.get(key);
+    // INV-33: Inclusive expiry (`expiresAt >= now`) closes the exact 2*skew boundary off-by-one replay.
+    if (existing !== undefined && existing >= now) return false;
+    this.insert(key, now, existing !== undefined);
     return true;
   }
 
   has(key: string, now: number): boolean {
-    this.prune(now);
-    return this.entries.has(key);
+    const expiresAt = this.entries.get(key);
+    if (expiresAt === undefined) return false;
+    if (expiresAt < now) {
+      this.entries.delete(key);
+      return false;
+    }
+    return true;
   }
 
   record(key: string, now: number): void {
-    this.prune(now);
-    this.entries.delete(key);
-    this.entries.set(key, now + this.ttlMs);
-    while (this.entries.size > this.capacity) {
-      const oldest = this.entries.keys().next().value as string | undefined;
-      if (oldest === undefined) break;
-      this.entries.delete(oldest);
-    }
+    this.insert(key, now, this.entries.has(key));
   }
 
   get size(): number {
     return this.entries.size;
   }
 
-  private prune(now: number): void {
+  private insert(key: string, now: number, existed: boolean): void {
+    if (now < this.maxNow) {
+      this.monotonic = false;
+    } else {
+      this.maxNow = now;
+    }
+    if (this.monotonic) {
+      this.pruneQueueHead(now);
+    }
+    const expiresAt = now + this.ttlMs;
+    if (existed) this.entries.delete(key);
+    this.entries.set(key, expiresAt);
+    this.queueKeys.push(key);
+    this.queueExpiries.push(expiresAt);
+
+    if (this.entries.size > this.capacity) {
+      if (!this.monotonic) this.pruneAll(now);
+      while (this.entries.size > this.capacity && this.queueHead < this.queueKeys.length) {
+        const oldestKey = this.queueKeys[this.queueHead];
+        const oldestExp = this.queueExpiries[this.queueHead];
+        this.queueHead += 1;
+        if (oldestKey !== undefined && this.entries.get(oldestKey) === oldestExp) {
+          this.entries.delete(oldestKey);
+        }
+      }
+    }
+
+    if (this.queueHead > 256 && this.queueHead * 2 >= this.queueKeys.length) {
+      this.queueKeys = this.queueKeys.slice(this.queueHead);
+      this.queueExpiries = this.queueExpiries.slice(this.queueHead);
+      this.queueHead = 0;
+    }
+    if (this.entries.size === 0) {
+      this.queueKeys.length = 0;
+      this.queueExpiries.length = 0;
+      this.queueHead = 0;
+      this.monotonic = true;
+      this.maxNow = Number.NEGATIVE_INFINITY;
+    }
+  }
+
+  private pruneQueueHead(now: number): void {
+    while (this.queueHead < this.queueKeys.length) {
+      const exp = this.queueExpiries[this.queueHead];
+      if (exp === undefined || exp >= now) break;
+      const key = this.queueKeys[this.queueHead];
+      this.queueHead += 1;
+      if (key !== undefined && this.entries.get(key) === exp) {
+        this.entries.delete(key);
+      }
+    }
+  }
+
+  private pruneAll(now: number): void {
     for (const [key, expiresAt] of this.entries) {
-      if (expiresAt > now) continue;
-      this.entries.delete(key);
+      if (expiresAt < now) this.entries.delete(key);
     }
   }
 }
@@ -376,22 +431,26 @@ export class FixedWindowRateLimiter {
 
   accept(key: string, now: number): boolean {
     const current = this.entries.get(key);
-    if (!current || now - current.start >= this.windowMs || now < current.start) {
-      this.entries.delete(key);
+    if (!current) {
       this.entries.set(key, { start: now, count: 1 });
       this.trim();
       return true;
     }
+    // INV-40: Small clock rollbacks (< windowMs) must not reset quota; only full-window jumps (>= windowMs) start a new window.
+    if (Math.abs(now - current.start) >= this.windowMs) {
+      current.start = now;
+      current.count = 1;
+      return true;
+    }
     if (current.count >= this.limit) return false;
     current.count += 1;
-    this.entries.delete(key);
-    this.entries.set(key, current);
     return true;
   }
 
   retryAfterMs(key: string, now: number): number {
     const current = this.entries.get(key);
-    if (!current || now < current.start || now - current.start >= this.windowMs) return 0;
+    if (!current || Math.abs(now - current.start) >= this.windowMs) return 0;
+    if (now < current.start) return Math.max(1, this.windowMs);
     return Math.max(1, current.start + this.windowMs - now);
   }
 
@@ -411,39 +470,60 @@ export interface JsonLineDecoderOptions {
 }
 
 export class JsonLineDecoder {
-  private buffer = Buffer.alloc(0);
+  private accBuf: Buffer | null = null;
+  private bufferedBytes = 0;
   private discarding = false;
   private readonly maxBytes: number;
 
   constructor(private readonly options: JsonLineDecoderOptions) {
-    this.maxBytes = options.maxBytes ?? MAX_FRAME_BYTES;
+    const maxBytes = options.maxBytes ?? MAX_FRAME_BYTES;
+    // INV-33: Reject NaN, Infinity, non-integers, or non-positive maxBytes.
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
+      throw new Error("Pi Agent Swarm JSONL maxBytes is invalid");
+    }
+    this.maxBytes = maxBytes;
   }
 
   push(chunk: Buffer | Uint8Array): void {
-    let incoming = Buffer.from(chunk);
+    const raw = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    let offset = 0;
     if (this.discarding) {
-      const newline = incoming.indexOf(0x0a);
+      const newline = raw.indexOf(0x0a);
       if (newline < 0) return;
-      incoming = incoming.subarray(newline + 1);
+      offset = newline + 1;
       this.discarding = false;
     }
-    if (incoming.length === 0) return;
-    this.buffer = Buffer.concat([this.buffer, incoming]);
-    while (true) {
-      const newline = this.buffer.indexOf(0x0a);
-      if (newline < 0) break;
-      const line = this.buffer.subarray(0, newline);
-      this.buffer = this.buffer.subarray(newline + 1);
-      if (line.length > this.maxBytes) {
-        this.options.onError(new Error("Pi Agent Swarm JSONL record is too large"));
-        continue;
+    if (offset >= raw.length) return;
+
+    while (offset < raw.length) {
+      const newline = raw.indexOf(0x0a, offset);
+      if (newline < 0) {
+        const remainingLen = raw.length - offset;
+        const nextTotal = this.bufferedBytes + remainingLen;
+        if (nextTotal > this.maxBytes) {
+          this.bufferedBytes = 0;
+          this.discarding = true;
+          this.options.onError(new Error("Pi Agent Swarm JSONL record is too large"));
+        } else {
+          this.appendToAccumulator(raw, offset, raw.length, nextTotal);
+        }
+        return;
       }
-      this.decodeLine(line);
-    }
-    if (this.buffer.length > this.maxBytes) {
-      this.buffer = Buffer.alloc(0);
-      this.discarding = true;
-      this.options.onError(new Error("Pi Agent Swarm JSONL record is too large"));
+
+      const sliceLen = newline - offset;
+      const totalLen = this.bufferedBytes + sliceLen;
+      if (totalLen > this.maxBytes) {
+        this.bufferedBytes = 0;
+        this.options.onError(new Error("Pi Agent Swarm JSONL record is too large"));
+      } else if (this.bufferedBytes === 0) {
+        this.decodeLine(raw.subarray(offset, newline));
+      } else {
+        const acc = this.appendToAccumulator(raw, offset, newline, totalLen);
+        const line = acc.subarray(0, totalLen);
+        this.bufferedBytes = 0;
+        this.decodeLine(line);
+      }
+      offset = newline + 1;
     }
   }
 
@@ -452,18 +532,35 @@ export class JsonLineDecoder {
       this.discarding = false;
       return;
     }
-    if (this.buffer.length === 0) return;
-    const line = this.buffer;
-    this.buffer = Buffer.alloc(0);
+    if (this.bufferedBytes === 0 || !this.accBuf) return;
+    const line = this.accBuf.subarray(0, this.bufferedBytes);
+    this.bufferedBytes = 0;
     this.decodeLine(line);
   }
 
+  private appendToAccumulator(src: Buffer, start: number, end: number, needed: number): Buffer {
+    if (!this.accBuf || this.accBuf.length < needed) {
+      let nextCap = this.accBuf ? this.accBuf.length : 512;
+      while (nextCap < needed) nextCap = Math.min(this.maxBytes, nextCap * 2);
+      const nextBuf = Buffer.allocUnsafe(nextCap);
+      if (this.accBuf && this.bufferedBytes > 0) {
+        this.accBuf.copy(nextBuf, 0, 0, this.bufferedBytes);
+      }
+      this.accBuf = nextBuf;
+    }
+    if (end > start) {
+      src.copy(this.accBuf, this.bufferedBytes, start, end);
+      this.bufferedBytes = needed;
+    }
+    return this.accBuf;
+  }
+
   private decodeLine(value: Buffer): void {
-    const line = value.at(-1) === 0x0d ? value.subarray(0, -1) : value;
+    const line = value.length > 0 && value[value.length - 1] === 0x0d ? value.subarray(0, -1) : value;
     if (line.length === 0) return;
     let text: string;
     try {
-      text = new TextDecoder("utf-8", { fatal: true }).decode(line);
+      text = UTF8_DECODER.decode(line);
     } catch {
       this.options.onError(new Error("Pi Agent Swarm JSONL record contains invalid UTF-8"));
       return;
@@ -478,11 +575,7 @@ export class JsonLineDecoder {
 
 export function validatePeerDescription(value: unknown): SwarmPeerDescription {
   if (!isRecord(value)) throw new Error("Pi Agent Swarm peer description is invalid");
-  assertExactKeys(
-    value,
-    ["acceptsRequests", "color", "cwd", "endpointId", "launchId", "name", "pid", "protocolVersion", "sessionId"],
-    "peer description",
-  );
+  assertExactKeys(value, PEER_DESCRIPTION_KEYS, "peer description");
   if (value.protocolVersion !== SWARM_PROTOCOL_VERSION) {
     throw new Error("Pi Agent Swarm peer protocol version is unsupported");
   }
@@ -499,7 +592,7 @@ export function validatePeerDescription(value: unknown): SwarmPeerDescription {
   }
   let color: string | undefined;
   if (value.color !== undefined) {
-    if (typeof value.color !== "string" || !/^#[0-9a-f]{6}$/u.test(value.color.toLowerCase())) {
+    if (typeof value.color !== "string" || !HEX_COLOR.test(value.color.toLowerCase())) {
       throw new Error("Pi Agent Swarm peer color is invalid");
     }
     color = value.color.toLowerCase();
@@ -519,27 +612,13 @@ export function validatePeerDescription(value: unknown): SwarmPeerDescription {
 
 function normalizeUnsignedFrame(value: UnsignedSwarmFrame): UnsignedSwarmFrame {
   if (!isRecord(value)) throw new Error("Pi Agent Swarm frame must be an object");
-  assertExactKeys(
-    value,
-    [
-      "groupId",
-      "issuedAt",
-      "nonce",
-      "payload",
-      "requestId",
-      "senderEndpointId",
-      "senderSessionId",
-      "targetEndpointId",
-      "targetSessionId",
-    ],
-    "frame",
-  );
+  assertExactKeys(value, UNSIGNED_FRAME_KEYS, "frame");
   return normalizeUnsignedFrameFields(value);
 }
 
 function normalizeUnsignedFrameFields(value: Record<string, unknown>): UnsignedSwarmFrame {
   const groupId = value.groupId;
-  if (typeof groupId !== "string" || !GROUP_ID.test(groupId)) {
+  if (typeof groupId !== "string" || !isLowerHex(groupId, 32)) {
     throw new Error("Pi Agent Swarm frame group id is invalid");
   }
   return {
@@ -557,23 +636,7 @@ function normalizeUnsignedFrameFields(value: Record<string, unknown>): UnsignedS
 
 function normalizeSignedFrame(value: unknown): SignedSwarmFrame {
   if (!isRecord(value)) throw new Error("Pi Agent Swarm frame must be an object");
-  assertExactKeys(
-    value,
-    [
-      "groupId",
-      "issuedAt",
-      "mac",
-      "nonce",
-      "payload",
-      "requestId",
-      "senderEndpointId",
-      "senderSessionId",
-      "targetEndpointId",
-      "targetSessionId",
-      "version",
-    ],
-    "signed frame",
-  );
+  assertExactKeys(value, SIGNED_FRAME_KEYS, "signed frame");
   if (value.version !== SWARM_PROTOCOL_VERSION) {
     throw new Error("Pi Agent Swarm frame protocol version is unsupported");
   }
@@ -589,15 +652,15 @@ function validatePayload(value: unknown): SwarmPayload {
     throw new Error("Pi Agent Swarm frame payload is invalid");
   }
   if (value.kind === "describe") {
-    assertExactKeys(value, ["kind"], "describe payload");
+    assertExactKeys(value, DESCRIBE_PAYLOAD_KEYS, "describe payload");
     return { kind: "describe" };
   }
   if (value.kind === "description") {
-    assertExactKeys(value, ["kind", "peer"], "description payload");
+    assertExactKeys(value, DESCRIPTION_PAYLOAD_KEYS, "description payload");
     return { kind: "description", peer: validatePeerDescription(value.peer) };
   }
   if (value.kind === "message") {
-    assertExactKeys(value, ["kickoffCapability", "kind", "message"], "message payload");
+    assertExactKeys(value, MESSAGE_PAYLOAD_KEYS, "message payload");
     const kickoffCapability = optionalId(value.kickoffCapability, "kickoff capability");
     const message = validateMessage(value.message);
     if (kickoffCapability && message.mode !== "kickoff") {
@@ -610,7 +673,7 @@ function validatePayload(value: unknown): SwarmPayload {
     };
   }
   if (value.kind === "ack") {
-    assertExactKeys(value, ["code", "error", "kind", "retryAfterMs", "status"], "ack payload");
+    assertExactKeys(value, ACK_PAYLOAD_KEYS, "ack payload");
     const status = value.status;
     if (status !== "accepted" && status !== "duplicate" && status !== "rejected" && status !== "busy") {
       throw new Error("Pi Agent Swarm ack status is invalid");
@@ -638,17 +701,13 @@ function validatePayload(value: unknown): SwarmPayload {
 
 function normalizeUnsignedEndpointManifest(value: UnsignedEndpointManifest): UnsignedEndpointManifest {
   if (!isRecord(value)) throw new Error("Pi Agent Swarm endpoint manifest must be an object");
-  assertExactKeys(
-    value,
-    ["endpointId", "groupId", "pid", "publishedAt", "sessionId", "socketName"],
-    "endpoint manifest",
-  );
+  assertExactKeys(value, UNSIGNED_MANIFEST_KEYS, "endpoint manifest");
   return normalizeUnsignedEndpointManifestFields(value);
 }
 
 function normalizeUnsignedEndpointManifestFields(value: Record<string, unknown>): UnsignedEndpointManifest {
   const groupId = value.groupId;
-  if (typeof groupId !== "string" || !GROUP_ID.test(groupId)) {
+  if (typeof groupId !== "string" || !isLowerHex(groupId, 32)) {
     throw new Error("Pi Agent Swarm endpoint manifest group id is invalid");
   }
   const endpointId = requiredEndpointId(value.endpointId, "endpoint manifest id");
@@ -670,11 +729,7 @@ function normalizeUnsignedEndpointManifestFields(value: Record<string, unknown>)
 
 function normalizeSignedEndpointManifest(value: unknown): SignedEndpointManifest {
   if (!isRecord(value)) throw new Error("Pi Agent Swarm endpoint manifest must be an object");
-  assertExactKeys(
-    value,
-    ["endpointId", "groupId", "mac", "pid", "publishedAt", "sessionId", "socketName", "version"],
-    "signed endpoint manifest",
-  );
+  assertExactKeys(value, SIGNED_MANIFEST_KEYS, "signed endpoint manifest");
   if (value.version !== SWARM_PROTOCOL_VERSION) {
     throw new Error("Pi Agent Swarm endpoint manifest protocol version is unsupported");
   }
@@ -686,7 +741,7 @@ function normalizeSignedEndpointManifest(value: unknown): SignedEndpointManifest
 }
 
 function keyedMac(domain: string, value: object, secret: Uint8Array): string {
-  const key = Buffer.from(secret);
+  const key = Buffer.isBuffer(secret) ? secret : Buffer.from(secret);
   if (key.length !== 32) throw new Error("Pi Agent Swarm group secret must be exactly 32 bytes");
   return createHmac("sha256", key).update(domain).update(canonicalJson(value)).digest("base64url");
 }
@@ -716,23 +771,51 @@ function canonicalJson(value: unknown): string {
   throw new Error("Pi Agent Swarm frame contains unsupported data");
 }
 
+function isSafeId(value: string): boolean {
+  const len = value.length;
+  if (len === 0 || len > 128) return false;
+  for (let i = 0; i < len; i += 1) {
+    const c = value.charCodeAt(i);
+    if (
+      !(
+        (c >= 48 && c <= 57) || // 0-9
+        (c >= 65 && c <= 90) || // A-Z
+        (c >= 97 && c <= 122) || // a-z
+        c === 95 || // _
+        c === 45 // -
+      )
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isLowerHex(value: string, expectedLen: number): boolean {
+  if (value.length !== expectedLen) return false;
+  for (let i = 0; i < expectedLen; i += 1) {
+    const c = value.charCodeAt(i);
+    if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102))) return false;
+  }
+  return true;
+}
+
 function requiredId(value: unknown, label: string): string {
-  if (typeof value !== "string" || !SAFE_ID.test(value)) {
+  if (typeof value !== "string" || !isSafeId(value)) {
     throw new Error(`Pi Agent Swarm ${label} is invalid`);
   }
   return value;
 }
 
 function requiredEndpointId(value: unknown, label: string): string {
-  if (typeof value !== "string" || !ENDPOINT_ID.test(value)) {
+  if (typeof value !== "string" || !isLowerHex(value, 24)) {
     throw new Error(`Pi Agent Swarm ${label} is invalid`);
   }
   return value;
 }
 
 function optionalId(value: unknown, label: string): string | undefined {
-  if (value === undefined) return undefined;
-  return requiredId(value, label);
+  return value === undefined ? undefined : requiredId(value, label);
 }
 
 function optionalAckCode(value: unknown): SwarmAckCode | undefined {
@@ -745,7 +828,7 @@ function optionalAckCode(value: unknown): SwarmAckCode | undefined {
 
 function optionalBoundedString(value: unknown, label: string, maxBytes: number): string | undefined {
   if (value === undefined) return undefined;
-  if (typeof value !== "string" || Buffer.byteLength(value, "utf8") > maxBytes) {
+  if (typeof value !== "string" || (value.length * 4 > maxBytes && Buffer.byteLength(value, "utf8") > maxBytes)) {
     throw new Error(`Pi Agent Swarm ${label} is invalid`);
   }
   return value;
@@ -765,13 +848,10 @@ function finiteInteger(value: unknown, label: string): number {
   return value;
 }
 
-function assertExactKeys(value: Record<string, unknown>, allowed: readonly string[], label: string): void {
-  const allowedKeys = new Set(allowed);
-  for (const key of Object.keys(value)) {
-    if (!allowedKeys.has(key)) throw new Error(`Pi Agent Swarm ${label} contains an unknown field`);
+function assertExactKeys(value: Record<string, unknown>, allowed: ReadonlySet<string>, label: string): void {
+  for (const key in value) {
+    if (Object.hasOwn(value, key) && !allowed.has(key)) {
+      throw new Error(`Pi Agent Swarm ${label} contains an unknown field`);
+    }
   }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

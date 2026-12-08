@@ -1,3 +1,5 @@
+import { extractJsonCandidates, isRecord } from "./internal-utils.js";
+
 export type VerdictValue = "pass" | "fail" | "uncertain";
 export type VerdictNextStep = "accept" | "revise" | "human_review";
 
@@ -23,10 +25,10 @@ const VALID_VERDICTS = new Set<VerdictValue>(["pass", "fail", "uncertain"]);
 const VALID_NEXT_STEPS = new Set<VerdictNextStep>(["accept", "revise", "human_review"]);
 
 export function validateReviewerVerdict(raw: unknown): ReviewerVerdict {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+  if (!isRecord(raw)) {
     throw new Error("Reviewer verdict must be a JSON object");
   }
-  const obj = raw as Record<string, unknown>;
+  const obj = raw;
   if (typeof obj.verdict !== "string" || !VALID_VERDICTS.has(obj.verdict as VerdictValue)) {
     throw new Error(`Invalid reviewer verdict "${String(obj.verdict)}"`);
   }
@@ -42,38 +44,31 @@ export function validateReviewerVerdict(raw: unknown): ReviewerVerdict {
   ) {
     throw new Error(`Invalid recommended_next_step "${String(obj.recommended_next_step)}"`);
   }
+  const verdict = obj.verdict as VerdictValue;
+  const recommendedNextStep = obj.recommended_next_step as VerdictNextStep;
+  if (verdict === "pass" && (blocking_issues.length > 0 || recommendedNextStep !== "accept")) {
+    throw new Error('Reviewer verdict "pass" must have no blocking_issues and recommended_next_step "accept"');
+  }
   return {
-    verdict: obj.verdict as VerdictValue,
+    verdict,
     score: obj.score,
     blocking_issues,
     non_blocking_issues,
     evidence_checked,
-    recommended_next_step: obj.recommended_next_step as VerdictNextStep,
+    recommended_next_step: recommendedNextStep,
   };
 }
 
 export function parseReviewerVerdict(text: string): ReviewerVerdict | undefined {
-  const candidates: string[] = [];
-  const fencedRegex = /```(?:json)?\s*([\s\S]*?)```/giu;
-  for (const match of text.matchAll(fencedRegex)) {
-    if (match[1]?.trim()) candidates.push(match[1].trim());
-  }
-  const trimmed = text.trim();
-  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-    candidates.push(trimmed);
-  } else {
-    const firstBrace = text.indexOf("{");
-    const lastBrace = text.lastIndexOf("}");
-    if (firstBrace >= 0 && lastBrace > firstBrace) {
-      candidates.push(text.slice(firstBrace, lastBrace + 1));
-    }
-  }
-  for (const candidate of candidates) {
+  const candidates = extractJsonCandidates(text);
+  for (let i = candidates.length - 1; i >= 0; i -= 1) {
+    const candidate = candidates[i];
+    if (!candidate) continue;
     try {
       const parsed = JSON.parse(candidate) as unknown;
       return validateReviewerVerdict(parsed);
     } catch {
-      // Try next candidate block.
+      // Try the previous candidate block.
     }
   }
   return undefined;
@@ -156,19 +151,19 @@ export class ReviewerVerdictStore {
         `Protocol violation: verdict for message "${params.messageId}" is immutable and cannot be overwritten`,
       );
     }
-    const frozen: RecordedReviewerVerdict = Object.freeze({
+    const frozen = Object.freeze({
       id: params.messageId,
       taskId: params.taskId,
       reviewerSessionId: params.senderSessionId,
       recordedAt: params.recordedAt,
       verdict: Object.freeze({
         ...params.verdict,
-        blocking_issues: [...params.verdict.blocking_issues],
-        non_blocking_issues: [...params.verdict.non_blocking_issues],
-        evidence_checked: [...params.verdict.evidence_checked],
+        blocking_issues: Object.freeze([...params.verdict.blocking_issues]),
+        non_blocking_issues: Object.freeze([...params.verdict.non_blocking_issues]),
+        evidence_checked: Object.freeze([...params.verdict.evidence_checked]),
       }),
       immutable: true,
-    });
+    }) as unknown as RecordedReviewerVerdict;
     this.records.push(frozen);
     this.byMessageId.set(params.messageId, frozen);
     return frozen;
@@ -187,7 +182,7 @@ export class ReviewerVerdictStore {
   }
 
   hasPassingVerdict(taskId: string): boolean {
-    return this.records.some((rec) => rec.taskId === taskId && rec.verdict.verdict === "pass");
+    return this.latestForTask(taskId)?.verdict.verdict === "pass";
   }
 
   consecutiveFailsForTask(taskId: string): number {

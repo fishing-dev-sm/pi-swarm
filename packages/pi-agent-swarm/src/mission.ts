@@ -1,6 +1,7 @@
 import { readFile, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { atomicJson, ensureStorageRoot, SECRET_PATTERNS, WORKER_RECYCLING_DIRECTORY } from "./context-recycling.js";
+import { isRecord } from "./internal-utils.js";
 import type { WorkerRole } from "./profiles.js";
 
 export type MissionState =
@@ -12,6 +13,10 @@ export type MissionState =
   | "closed_by_handoff";
 
 export type MissionOutcome = "achieved" | "with_residuals" | "handoff";
+
+const MISSION_STATES: ReadonlySet<MissionState> = new Set(
+  "active converging final_wrap_up completed auto_completed closed_by_handoff".split(" ") as MissionState[],
+);
 
 export interface MissionCountdownSettings {
   /** Enable first-principles mission countdown support. */
@@ -102,6 +107,18 @@ export function isMissionConverging(record: SwarmMissionRecord | undefined): boo
   return record !== undefined && (record.state === "converging" || record.state === "final_wrap_up");
 }
 
+function requireBoundedMissionText(value: unknown, maxChars: number, message: string): string {
+  const trimmed = typeof value === "string" ? value.trim() : "";
+  if (trimmed.length === 0 || trimmed.length > maxChars) throw new Error(message);
+  return trimmed;
+}
+
+function assertNoMissionSecrets(text: string, label: string): void {
+  if (SECRET_PATTERNS.some((pattern) => pattern.test(text))) {
+    throw new Error(`Mission ${label} must not contain swarm invite tokens or secret credentials.`);
+  }
+}
+
 export function validateMissionStartInput(
   input: MissionStartInput,
   settings: MissionCountdownSettings,
@@ -113,29 +130,27 @@ export function validateMissionStartInput(
   estimatedMinutes: number;
   clamped: boolean;
 } {
-  const firstPrinciples = typeof input.firstPrinciples === "string" ? input.firstPrinciples.trim() : "";
-  if (firstPrinciples.length === 0 || firstPrinciples.length > 4_096) {
-    throw new Error("Mission firstPrinciples must be a non-empty string (max 4096 chars).");
-  }
-  const acceptanceCriteria = typeof input.acceptanceCriteria === "string" ? input.acceptanceCriteria.trim() : "";
-  if (acceptanceCriteria.length === 0 || acceptanceCriteria.length > 4_096) {
-    throw new Error("Mission acceptanceCriteria must be a non-empty string (max 4096 chars).");
-  }
+  const firstPrinciples = requireBoundedMissionText(
+    input.firstPrinciples,
+    4_096,
+    "Mission firstPrinciples must be a non-empty string (max 4096 chars).",
+  );
+  const acceptanceCriteria = requireBoundedMissionText(
+    input.acceptanceCriteria,
+    4_096,
+    "Mission acceptanceCriteria must be a non-empty string (max 4096 chars).",
+  );
   const constraints =
     typeof input.constraints === "string" && input.constraints.trim().length > 0
       ? input.constraints.trim().slice(0, 4_096)
       : undefined;
-  const combined = `${firstPrinciples}\n${acceptanceCriteria}\n${constraints ?? ""}`;
-  if (SECRET_PATTERNS.some((pattern) => pattern.test(combined))) {
-    throw new Error("Mission definition must not contain swarm invite tokens or secret credentials.");
-  }
+  assertNoMissionSecrets(`${firstPrinciples}\n${acceptanceCriteria}\n${constraints ?? ""}`, "definition");
   const requestedMinutes = input.estimatedMinutes;
   if (typeof requestedMinutes !== "number" || !Number.isFinite(requestedMinutes) || requestedMinutes <= 0) {
     throw new Error("Mission estimatedMinutes must be a positive finite number.");
   }
   const min = Math.max(0.001, settings.minMinutes);
-  const max = Math.max(min, settings.maxMinutes);
-  const estimatedMinutes = Math.min(max, Math.max(min, requestedMinutes));
+  const estimatedMinutes = Math.min(Math.max(min, settings.maxMinutes), Math.max(min, requestedMinutes));
   return {
     firstPrinciples,
     acceptanceCriteria,
@@ -151,16 +166,18 @@ export function validateMissionCompleteInput(input: MissionCompleteInput): {
   outcome: "achieved" | "with_residuals";
   residuals: string[];
 } {
-  const summary = typeof input.summary === "string" ? input.summary.trim() : "";
-  if (summary.length === 0 || summary.length > 8_192) {
-    throw new Error("Mission complete requires a non-empty summary (max 8192 chars).");
-  }
+  const summary = requireBoundedMissionText(
+    input.summary,
+    8_192,
+    "Mission complete requires a non-empty summary (max 8192 chars).",
+  );
   const residuals = Array.isArray(input.residuals)
     ? input.residuals
         .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
         .map((item) => item.trim().slice(0, 1_024))
         .slice(0, 32)
     : [];
+  assertNoMissionSecrets(`${summary}\n${residuals.join("\n")}`, "completion");
   const outcome: "achieved" | "with_residuals" =
     input.outcome === "with_residuals" || residuals.length > 0 ? "with_residuals" : "achieved";
   return { summary, outcome, residuals };
@@ -169,10 +186,8 @@ export function validateMissionCompleteInput(input: MissionCompleteInput): {
 export async function readActiveMission(projectRoot: string): Promise<SwarmMissionRecord | undefined> {
   const paths = missionPaths(projectRoot);
   try {
-    const raw = await readFile(paths.activePath, "utf8");
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-    const rec = parsed as Record<string, unknown>;
+    const rec = JSON.parse(await readFile(paths.activePath, "utf8")) as unknown;
+    if (!isRecord(rec)) return undefined;
     if (
       rec.schemaVersion !== 1 ||
       typeof rec.missionId !== "string" ||
@@ -180,12 +195,20 @@ export async function readActiveMission(projectRoot: string): Promise<SwarmMissi
       typeof rec.firstPrinciples !== "string" ||
       typeof rec.acceptanceCriteria !== "string" ||
       typeof rec.deadlineAt !== "number" ||
+      !Number.isFinite(rec.deadlineAt) ||
       typeof rec.startedAt !== "number" ||
-      typeof rec.state !== "string"
+      !Number.isFinite(rec.startedAt) ||
+      rec.startedAt <= 0 ||
+      rec.deadlineAt < rec.startedAt ||
+      typeof rec.estimatedMinutes !== "number" ||
+      !Number.isFinite(rec.estimatedMinutes) ||
+      rec.estimatedMinutes <= 0 ||
+      typeof rec.state !== "string" ||
+      !MISSION_STATES.has(rec.state as MissionState)
     ) {
       return undefined;
     }
-    return parsed as SwarmMissionRecord;
+    return rec as unknown as SwarmMissionRecord;
   } catch {
     return undefined;
   }

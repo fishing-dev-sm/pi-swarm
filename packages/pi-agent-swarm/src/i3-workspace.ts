@@ -17,6 +17,7 @@
  */
 
 import { readFileSync } from "node:fs";
+import { abortableSleep as sleepWithAbort, throwIfAborted } from "./internal-utils.js";
 
 export interface I3CommandResult {
   stdout: string;
@@ -254,28 +255,6 @@ function quoteI3Value(value: string): string {
   return `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
 }
 
-async function abortableSleep(milliseconds: number, signal?: AbortSignal): Promise<void> {
-  throwIfAborted(signal, "Pi Agent Swarm i3 workspace wait was aborted");
-  await new Promise<void>((resolve, reject) => {
-    const finish = (error?: Error) => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", abort);
-      if (error) reject(error);
-      else resolve();
-    };
-    const timer = setTimeout(() => finish(), milliseconds);
-    const abort = () => finish(abortError("Pi Agent Swarm i3 workspace wait was aborted"));
-    signal?.addEventListener("abort", abort, { once: true });
-    if (signal?.aborted) abort();
-  });
-}
-
-function throwIfAborted(signal: AbortSignal | undefined, message: string): void {
-  if (signal?.aborted) throw abortError(message);
-}
-
-function abortError(message: string): Error {
-  const error = new Error(message);
-  error.name = "AbortError";
-  return error;
+function abortableSleep(milliseconds: number, signal?: AbortSignal): Promise<void> {
+  return sleepWithAbort(milliseconds, signal, "Pi Agent Swarm i3 workspace wait was aborted");
 }

@@ -1,6 +1,7 @@
-import { existsSync, readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { WORKER_RECYCLING_DIRECTORY } from "./context-recycling.js";
+import { errorMessage, isMissingError, isRecord } from "./internal-utils.js";
 import { DEFAULT_ORG_VERSION } from "./ledger.js";
 import type { SwarmRole } from "./profiles.js";
 import type { SwarmReviewPolicy } from "./settings.js";
@@ -43,6 +44,25 @@ const VALID_INTENTS = new Set<SemanticIntent>(["assign", "evidence", "verdict", 
 const FORBIDDEN_ROLE_KEYS = new Set(["cwd", "defaultCwd", "workingDirectory", "workdir"]);
 const SAFE_ROLE_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u;
 const SAFE_PROFILE_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
+const MAX_ORG_CACHE_ENTRIES = 64;
+
+interface OrgLoadResult {
+  config: SwarmOrgConfig;
+  source: "project" | "built-in";
+  path: string;
+  warning?: string;
+}
+
+interface OrgCacheEntry {
+  dev: number;
+  ino: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  size: number;
+  result: Readonly<OrgLoadResult>;
+}
+
+const orgConfigCache = new Map<string, OrgCacheEntry>();
 
 export const DEFAULT_STAR_ORG: Readonly<SwarmOrgConfig> = Object.freeze<SwarmOrgConfig>({
   schemaVersion: 1,
@@ -62,79 +82,69 @@ export function orgConfigPathForProject(projectRoot: string): string {
 }
 
 export function validateOrgDocument(raw: unknown): SwarmOrgConfig {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new Error("org.json must be a JSON object");
+  if (!isRecord(raw)) throw new Error("org.json must be a JSON object");
+  if (raw.schemaVersion !== undefined && raw.schemaVersion !== 1) {
+    throw new Error(`Unsupported org.json schemaVersion: ${String(raw.schemaVersion)}`);
   }
-  const obj = raw as Record<string, unknown>;
-  if (obj.schemaVersion !== undefined && obj.schemaVersion !== 1) {
-    throw new Error(`Unsupported org.json schemaVersion: ${String(obj.schemaVersion)}`);
-  }
-  const version = typeof obj.version === "string" && obj.version.trim().length > 0 ? obj.version.trim() : "v1-custom";
-  const strictTaskId = obj.strictTaskId === true;
+  const version = typeof raw.version === "string" && raw.version.trim().length > 0 ? raw.version.trim() : "v1-custom";
+  const strictTaskId = raw.strictTaskId === true;
   let reviewPolicy: SwarmReviewPolicy | undefined;
-  if (obj.reviewPolicy !== undefined) {
-    if (obj.reviewPolicy !== "off" && obj.reviewPolicy !== "suggest" && obj.reviewPolicy !== "required") {
-      throw new Error(`org.json has invalid reviewPolicy "${String(obj.reviewPolicy)}"`);
+  if (raw.reviewPolicy !== undefined) {
+    if (raw.reviewPolicy !== "off" && raw.reviewPolicy !== "suggest" && raw.reviewPolicy !== "required") {
+      throw new Error(`org.json has invalid reviewPolicy "${String(raw.reviewPolicy)}"`);
     }
-    reviewPolicy = obj.reviewPolicy;
+    reviewPolicy = raw.reviewPolicy;
   }
+  if (!isRecord(raw.roles)) throw new Error("org.json requires a roles object");
 
-  if (!obj.roles || typeof obj.roles !== "object" || Array.isArray(obj.roles)) {
-    throw new Error("org.json requires a roles object");
-  }
   const roles: Record<string, OrgRoleDefinition> = {};
-  for (const [roleKey, rawRole] of Object.entries(obj.roles as Record<string, unknown>)) {
-    if (!SAFE_ROLE_KEY_RE.test(roleKey)) {
-      throw new Error(`org.json role key "${roleKey}" is invalid`);
-    }
-    if (!rawRole || typeof rawRole !== "object" || Array.isArray(rawRole)) {
-      throw new Error(`org.json role "${roleKey}" must be an object`);
-    }
-    const rec = rawRole as Record<string, unknown>;
-    for (const key of Object.keys(rec)) {
+  for (const [roleKey, rawRole] of Object.entries(raw.roles)) {
+    if (!SAFE_ROLE_KEY_RE.test(roleKey)) throw new Error(`org.json role key "${roleKey}" is invalid`);
+    if (!isRecord(rawRole)) throw new Error(`org.json role "${roleKey}" must be an object`);
+    for (const key of Object.keys(rawRole)) {
       if (FORBIDDEN_ROLE_KEYS.has(key)) {
         throw new Error(`org.json role "${roleKey}" forbids working-directory key "${key}"`);
       }
     }
-    if (typeof rec.role !== "string" || !VALID_ROLES.has(rec.role as SwarmRole)) {
-      throw new Error(`org.json role "${roleKey}" has invalid governance role "${String(rec.role)}"`);
+    if (typeof rawRole.role !== "string" || !VALID_ROLES.has(rawRole.role as SwarmRole)) {
+      throw new Error(`org.json role "${roleKey}" has invalid governance role "${String(rawRole.role)}"`);
     }
-    const profile = rec.profile === undefined ? "default" : rec.profile;
+    const profile = rawRole.profile === undefined ? "default" : rawRole.profile;
     if (typeof profile !== "string" || !SAFE_PROFILE_RE.test(profile)) {
       throw new Error(`org.json role "${roleKey}" has invalid profile "${String(profile)}"`);
     }
     let maxChildren: number | undefined;
-    if (rec.maxChildren !== undefined) {
+    if (rawRole.maxChildren !== undefined) {
       if (
-        typeof rec.maxChildren !== "number" ||
-        !Number.isInteger(rec.maxChildren) ||
-        rec.maxChildren < 0 ||
-        rec.maxChildren > 16
+        typeof rawRole.maxChildren !== "number" ||
+        !Number.isInteger(rawRole.maxChildren) ||
+        rawRole.maxChildren < 0 ||
+        rawRole.maxChildren > 16
       ) {
         throw new Error(`org.json role "${roleKey}" maxChildren must be an integer from 0 to 16`);
       }
-      maxChildren = rec.maxChildren;
+      maxChildren = rawRole.maxChildren;
     }
     let readableDirs: string[] | undefined;
-    if (rec.readableDirs !== undefined) {
+    if (rawRole.readableDirs !== undefined) {
       if (
-        !Array.isArray(rec.readableDirs) ||
-        rec.readableDirs.some((item) => typeof item !== "string" || item.trim().length === 0 || item.includes("\0"))
+        !Array.isArray(rawRole.readableDirs) ||
+        rawRole.readableDirs.some((item) => typeof item !== "string" || item.trim().length === 0 || item.includes("\0"))
       ) {
         throw new Error(`org.json role "${roleKey}" readableDirs must be an array of non-empty strings`);
       }
-      readableDirs = rec.readableDirs as string[];
+      readableDirs = rawRole.readableDirs as string[];
     }
     let defaultModelHint: string | undefined;
-    if (rec.defaultModelHint !== undefined) {
-      if (typeof rec.defaultModelHint !== "string" || rec.defaultModelHint.trim().length === 0) {
+    if (rawRole.defaultModelHint !== undefined) {
+      if (typeof rawRole.defaultModelHint !== "string" || rawRole.defaultModelHint.trim().length === 0) {
         throw new Error(`org.json role "${roleKey}" defaultModelHint must be a non-empty string`);
       }
-      defaultModelHint = rec.defaultModelHint.trim();
+      defaultModelHint = rawRole.defaultModelHint.trim();
     }
     roles[roleKey] = {
       id: roleKey,
-      role: rec.role as SwarmRole,
+      role: rawRole.role as SwarmRole,
       profile,
       ...(maxChildren !== undefined ? { maxChildren } : {}),
       ...(readableDirs ? { readableDirs } : {}),
@@ -143,29 +153,31 @@ export function validateOrgDocument(raw: unknown): SwarmOrgConfig {
   }
 
   const edges: OrgEdgeDefinition[] = [];
-  if (obj.edges !== undefined) {
-    if (!Array.isArray(obj.edges)) throw new Error("org.json edges must be an array");
-    for (const rawEdge of obj.edges) {
-      if (!rawEdge || typeof rawEdge !== "object" || Array.isArray(rawEdge)) {
-        throw new Error("org.json edge entry must be an object");
-      }
-      const edge = rawEdge as Record<string, unknown>;
-      if (typeof edge.from !== "string" || typeof edge.to !== "string" || !roles[edge.from] || !roles[edge.to]) {
-        throw new Error(`org.json edge references unknown role (${String(edge.from)} -> ${String(edge.to)})`);
+  if (raw.edges !== undefined) {
+    if (!Array.isArray(raw.edges)) throw new Error("org.json edges must be an array");
+    for (const rawEdge of raw.edges) {
+      if (!isRecord(rawEdge)) throw new Error("org.json edge entry must be an object");
+      if (
+        typeof rawEdge.from !== "string" ||
+        typeof rawEdge.to !== "string" ||
+        !roles[rawEdge.from] ||
+        !roles[rawEdge.to]
+      ) {
+        throw new Error(`org.json edge references unknown role (${String(rawEdge.from)} -> ${String(rawEdge.to)})`);
       }
       let allowedIntents: SemanticIntent[] | undefined;
-      if (edge.allowedIntents !== undefined) {
+      if (rawEdge.allowedIntents !== undefined) {
         if (
-          !Array.isArray(edge.allowedIntents) ||
-          edge.allowedIntents.some((i) => typeof i !== "string" || !VALID_INTENTS.has(i as SemanticIntent))
+          !Array.isArray(rawEdge.allowedIntents) ||
+          rawEdge.allowedIntents.some((i) => typeof i !== "string" || !VALID_INTENTS.has(i as SemanticIntent))
         ) {
           throw new Error("org.json edge allowedIntents contains an invalid intent");
         }
-        allowedIntents = edge.allowedIntents as SemanticIntent[];
+        allowedIntents = rawEdge.allowedIntents as SemanticIntent[];
       }
       edges.push({
-        from: edge.from,
-        to: edge.to,
+        from: rawEdge.from,
+        to: rawEdge.to,
         ...(allowedIntents ? { allowedIntents } : {}),
       });
     }
@@ -181,27 +193,60 @@ export function validateOrgDocument(raw: unknown): SwarmOrgConfig {
   };
 }
 
-export function loadProjectOrgConfig(projectRoot: string): {
-  config: SwarmOrgConfig;
-  source: "project" | "built-in";
-  path: string;
-  warning?: string;
-} {
+export function loadProjectOrgConfig(projectRoot: string): OrgLoadResult {
   const path = orgConfigPathForProject(projectRoot);
-  if (!existsSync(path)) {
-    return { config: DEFAULT_STAR_ORG, source: "built-in", path };
-  }
+  let stats: ReturnType<typeof lstatSync>;
   try {
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
-    return { config: validateOrgDocument(parsed), source: "project", path };
+    stats = lstatSync(path);
   } catch (error) {
+    orgConfigCache.delete(path);
+    if (isMissingError(error)) return { config: DEFAULT_STAR_ORG, source: "built-in", path };
     return {
       config: DEFAULT_STAR_ORG,
       source: "built-in",
       path,
-      warning: `Ignored invalid org.json (${path}): ${error instanceof Error ? error.message : String(error)}`,
+      warning: `Ignored invalid org.json (${path}): ${errorMessage(error)}`,
     };
   }
+
+  const cached = orgConfigCache.get(path);
+  if (
+    cached &&
+    cached.dev === stats.dev &&
+    cached.ino === stats.ino &&
+    cached.mtimeMs === stats.mtimeMs &&
+    cached.ctimeMs === stats.ctimeMs &&
+    cached.size === stats.size
+  ) {
+    return cached.result;
+  }
+
+  let result: OrgLoadResult;
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
+    result = Object.freeze({ config: freezeOrgConfig(validateOrgDocument(parsed)), source: "project" as const, path });
+  } catch (error) {
+    result = Object.freeze({
+      config: DEFAULT_STAR_ORG,
+      source: "built-in" as const,
+      path,
+      warning: `Ignored invalid org.json (${path}): ${errorMessage(error)}`,
+    });
+  }
+
+  if (orgConfigCache.size >= MAX_ORG_CACHE_ENTRIES) {
+    const oldest = orgConfigCache.keys().next().value as string | undefined;
+    if (oldest !== undefined) orgConfigCache.delete(oldest);
+  }
+  orgConfigCache.set(path, {
+    dev: stats.dev,
+    ino: stats.ino,
+    mtimeMs: stats.mtimeMs,
+    ctimeMs: stats.ctimeMs,
+    size: stats.size,
+    result,
+  });
+  return result;
 }
 
 /**
@@ -230,23 +275,33 @@ export function validateSemanticEnvelopeRouting(params: {
   if (!env.intent || !VALID_INTENTS.has(env.intent)) {
     throw new Error(`Semantic envelope has invalid intent "${String(env.intent)}"`);
   }
-  if (env.intent === "assign") {
-    if (params.fromRole !== "lead" || params.toRole === "lead") {
-      throw new Error(
-        `Org governance violation: intent "assign" flows strictly downward (lead -> worker), got ${params.fromRole} -> ${params.toRole}`,
-      );
-    }
-  } else if (env.intent === "evidence") {
-    if (params.fromRole === "lead" || params.toRole !== "lead") {
-      throw new Error(
-        `Org governance violation: intent "evidence" flows strictly upward (worker -> lead), got ${params.fromRole} -> ${params.toRole}`,
-      );
-    }
-  } else if (env.intent === "verdict") {
-    if (params.fromRole !== "reviewer" || params.toRole !== "lead") {
-      throw new Error(
-        `Org governance violation: intent "verdict" is restricted strictly to reviewer -> lead, got ${params.fromRole} -> ${params.toRole}`,
-      );
-    }
+  if (env.intent === "assign" && (params.fromRole !== "lead" || params.toRole === "lead")) {
+    throw new Error(
+      `Org governance violation: intent "assign" flows strictly downward (lead -> worker), got ${params.fromRole} -> ${params.toRole}`,
+    );
   }
+  if (env.intent === "evidence" && (params.fromRole === "lead" || params.toRole !== "lead")) {
+    throw new Error(
+      `Org governance violation: intent "evidence" flows strictly upward (worker -> lead), got ${params.fromRole} -> ${params.toRole}`,
+    );
+  }
+  if (env.intent === "verdict" && (params.fromRole !== "reviewer" || params.toRole !== "lead")) {
+    throw new Error(
+      `Org governance violation: intent "verdict" is restricted strictly to reviewer -> lead, got ${params.fromRole} -> ${params.toRole}`,
+    );
+  }
+}
+
+function freezeOrgConfig(config: SwarmOrgConfig): SwarmOrgConfig {
+  for (const role of Object.values(config.roles)) {
+    if (role.readableDirs) Object.freeze(role.readableDirs);
+    Object.freeze(role);
+  }
+  Object.freeze(config.roles);
+  for (const edge of config.edges) {
+    if (edge.allowedIntents) Object.freeze(edge.allowedIntents);
+    Object.freeze(edge);
+  }
+  Object.freeze(config.edges);
+  return Object.freeze(config);
 }

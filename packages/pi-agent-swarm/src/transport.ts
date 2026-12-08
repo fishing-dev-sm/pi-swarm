@@ -1,11 +1,13 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { constants } from "node:fs";
-import { chmod, lstat, open, opendir, rm } from "node:fs/promises";
+import { constants, lstatSync, readdirSync } from "node:fs";
+import { chmod, lstat, open, rm } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { basename, dirname, join, resolve } from "node:path";
+import { abortError, combineSignals, isMissingError, throwIfAborted } from "./internal-utils.js";
 import {
   createSignedEndpointManifest,
   createSignedFrame,
+  DEFAULT_CLOCK_SKEW_MS,
   FixedWindowRateLimiter,
   JsonLineDecoder,
   ReplayWindow,
@@ -38,6 +40,7 @@ import {
   removeOwnedEndpoint,
 } from "./runtime-directory.js";
 import {
+  assertPositiveDuration,
   closeSocketServer,
   isDeadEndpointError,
   listenSocketServer,
@@ -58,7 +61,8 @@ const MAX_INFLIGHT_DELIVERIES = 8;
 const MESSAGE_DEDUP_CAPACITY = 1_024;
 const MESSAGE_DEDUP_TTL_MS = 10 * 60_000;
 const FRAME_REPLAY_CAPACITY = 2_048;
-const FRAME_REPLAY_TTL_MS = 2 * 60_000;
+// INV-33: Strictly exceed 2 * DEFAULT_CLOCK_SKEW_MS to eliminate boundary off-by-one replay.
+const FRAME_REPLAY_TTL_MS = 2 * DEFAULT_CLOCK_SKEW_MS + 1;
 const MAX_REQUESTS_PER_MINUTE = 60;
 const MAX_TOTAL_REQUESTS_PER_MINUTE = 240;
 const RATE_WINDOW_MS = 60_000;
@@ -129,6 +133,17 @@ interface ManifestRecord {
   socketIdentity?: { dev: bigint; ino: bigint };
 }
 
+interface CachedManifestEntry {
+  dev: bigint;
+  ino: bigint;
+  mtimeMs: bigint;
+  ctimeMs: bigint;
+  size: bigint;
+  mode: bigint;
+  uid: bigint;
+  record: ManifestRecord;
+}
+
 interface ManifestReadResult {
   records: ManifestRecord[];
   issues: SwarmDiscoveryIssue[];
@@ -149,6 +164,8 @@ export class SwarmTransport {
   private readonly frameReplay = new ReplayWindow(FRAME_REPLAY_CAPACITY, FRAME_REPLAY_TTL_MS);
   private readonly responseReplay = new ReplayWindow(FRAME_REPLAY_CAPACITY, FRAME_REPLAY_TTL_MS);
   private readonly messageDedup = new ReplayWindow(MESSAGE_DEDUP_CAPACITY, MESSAGE_DEDUP_TTL_MS);
+  private readonly restoredSeenIds = new Set<string>();
+  private readonly manifestCache = new Map<string, CachedManifestEntry>();
   private readonly senderRateLimiter = new FixedWindowRateLimiter(
     MAX_REQUESTS_PER_MINUTE,
     RATE_WINDOW_MS,
@@ -159,31 +176,24 @@ export class SwarmTransport {
   private kickoffConsumed = false;
   private kickoffPending = false;
   private inflightDeliveries = 0;
-  private readonly pendingMessageIds = new Set<string>();
+  private readonly pendingMessageKeys = new Set<string>();
   private readonly now: () => number;
 
   constructor(private readonly options: SwarmTransportOptions) {
-    if (process.platform === "win32") {
-      throw new Error("Pi Agent Swarm local transport requires a POSIX platform");
-    }
+    if (process.platform === "win32") throw new Error("Pi Agent Swarm local transport requires a POSIX platform");
     if (options.group.secret.length !== 32) throw new Error("Pi Agent Swarm group secret is invalid");
-    if (options.requestTimeoutMs !== undefined) {
-      assertPositiveDuration(options.requestTimeoutMs, "Pi Agent Swarm request timeout");
+    for (const [val, label] of [
+      [options.requestTimeoutMs, "Pi Agent Swarm request timeout"],
+      [options.discoveryDeadlineMs, "Pi Agent Swarm discovery deadline"],
+      [options.discoveryProbeTimeoutMs, "Pi Agent Swarm discovery probe timeout"],
+    ] as const) {
+      if (val !== undefined) assertPositiveDuration(val, label);
     }
-    if (options.discoveryDeadlineMs !== undefined) {
-      assertPositiveDuration(options.discoveryDeadlineMs, "Pi Agent Swarm discovery deadline");
-    }
-    if (options.discoveryProbeTimeoutMs !== undefined) {
-      assertPositiveDuration(options.discoveryProbeTimeoutMs, "Pi Agent Swarm discovery probe timeout");
-    }
-    if (!SAFE_SESSION_ID.test(options.peer.sessionId)) {
-      throw new Error("Pi Agent Swarm local session id is invalid");
-    }
+    if (!SAFE_SESSION_ID.test(options.peer.sessionId)) throw new Error("Pi Agent Swarm local session id is invalid");
     if (options.peer.protocolVersion !== SWARM_PROTOCOL_VERSION) {
       throw new Error("Pi Agent Swarm local protocol version is invalid");
     }
-    const endpointId = options.endpointId ?? randomEndpointId();
-    this.peer = validatePeerDescription({ ...options.peer, endpointId });
+    this.peer = validatePeerDescription({ ...options.peer, endpointId: options.endpointId ?? randomEndpointId() });
     if (
       (options.kickoffCapability !== undefined && !SAFE_SESSION_ID.test(options.kickoffCapability)) ||
       Boolean(this.peer.launchId) !== Boolean(options.kickoffCapability)
@@ -192,8 +202,16 @@ export class SwarmTransport {
     }
     this.now = options.now ?? Date.now;
     this.kickoffConsumed = options.kickoffConsumed === true;
+    const initNow = this.now();
     for (const id of options.seenMessageIds ?? []) {
-      if (SAFE_SESSION_ID.test(id)) this.messageDedup.accept(id, this.now());
+      const sep = id.indexOf(":");
+      if (sep > 0) {
+        if (SAFE_SESSION_ID.test(id.slice(0, sep)) && SAFE_SESSION_ID.test(id.slice(sep + 1))) {
+          this.messageDedup.accept(id, initNow);
+        }
+      } else if (SAFE_SESSION_ID.test(id)) {
+        this.restoredSeenIds.add(id);
+      }
     }
   }
 
@@ -202,11 +220,13 @@ export class SwarmTransport {
   }
 
   setColor(color: string): void {
-    this.peer.color = color;
+    // INV-34: Validate before mutating this.peer so invalid color cannot break describe responses.
+    this.peer.color = validatePeerDescription({ ...this.peer, color }).color;
   }
 
   setName(name: string): void {
-    this.peer.name = name;
+    // INV-34: Validate before mutating this.peer so invalid name cannot break describe responses.
+    this.peer.name = validatePeerDescription({ ...this.peer, name }).name;
   }
 
   get peerDescription(): SwarmPeerDescription {
@@ -246,9 +266,7 @@ export class SwarmTransport {
       let cursor = 0;
       const worker = async () => {
         while (cursor < manifestResult.records.length && !operationSignal.aborted) {
-          const index = cursor;
-          cursor += 1;
-          const record = manifestResult.records[index];
+          const record = manifestResult.records[cursor++];
           if (!record || record.manifest.endpointId === this.peer.endpointId) continue;
           try {
             const response = await this.request(
@@ -291,16 +309,9 @@ export class SwarmTransport {
         }
       };
       await Promise.all(
-        Array.from(
-          {
-            length: Math.min(MAX_DISCOVERY_CONCURRENCY, manifestResult.records.length),
-          },
-          () => worker(),
-        ),
+        Array.from({ length: Math.min(MAX_DISCOVERY_CONCURRENCY, manifestResult.records.length) }, () => worker()),
       );
-      if (signal?.aborted || this.lifecycle.signal.aborted) {
-        throw abortError("Pi Agent Swarm peer discovery aborted");
-      }
+      if (signal?.aborted || this.lifecycle.signal.aborted) throw abortError("Pi Agent Swarm peer discovery aborted");
       if (deadline.signal.aborted) addIssue(issues, { code: "deadline_exceeded" });
       const peers: SwarmPeerDescription[] = [];
       const bySession = new Map<string, Array<{ peer: SwarmPeerDescription; record: ManifestRecord }>>();
@@ -310,11 +321,8 @@ export class SwarmTransport {
         bySession.set(item.peer.sessionId, matches);
       }
       for (const [sessionId, matches] of bySession) {
-        if (matches.length === 1 && matches[0]) {
-          peers.push(matches[0].peer);
-          continue;
-        }
-        addIssue(issues, { code: "identity_conflict", sessionId });
+        if (matches.length === 1 && matches[0]) peers.push(matches[0].peer);
+        else addIssue(issues, { code: "identity_conflict", sessionId });
       }
       return {
         peers: peers.sort((left, right) => left.sessionId.localeCompare(right.sessionId)),
@@ -339,9 +347,7 @@ export class SwarmTransport {
   ): Promise<SwarmDeliveryAck> {
     this.assertStarted();
     throwIfAborted(signal, "Pi Agent Swarm message send aborted");
-    if (!SAFE_SESSION_ID.test(targetSessionId)) {
-      throw new Error("Pi Agent Swarm target session id is invalid");
-    }
+    if (!SAFE_SESSION_ID.test(targetSessionId)) throw new Error("Pi Agent Swarm target session id is invalid");
     const message = validateMessage(value);
     validateMessageTiming(message, this.now());
     if (message.fromSessionId !== this.peer.sessionId) {
@@ -359,9 +365,7 @@ export class SwarmTransport {
     const manifestResult = await this.readManifests(signal);
     throwIfAborted(signal, "Pi Agent Swarm message send aborted");
     const candidates = manifestResult.records.filter(({ manifest }) => manifest.sessionId === targetSessionId);
-    if (candidates.length === 0) {
-      throw new Error(`Pi Agent Swarm session ${targetSessionId} is unavailable`);
-    }
+    if (candidates.length === 0) throw new Error(`Pi Agent Swarm session ${targetSessionId} is unavailable`);
     const record =
       candidates.length === 1 ? candidates[0] : await this.resolveUniqueTarget(targetSessionId, candidates, signal);
     if (!record) throw new Error(`Pi Agent Swarm session ${targetSessionId} is unavailable`);
@@ -369,11 +373,7 @@ export class SwarmTransport {
     try {
       response = await this.request(
         record,
-        {
-          kind: "message",
-          message,
-          ...(authorization ? { kickoffCapability: authorization.kickoffCapability } : {}),
-        },
+        { kind: "message", message, ...(authorization ? { kickoffCapability: authorization.kickoffCapability } : {}) },
         signal,
       );
     } catch (error) {
@@ -509,7 +509,9 @@ export class SwarmTransport {
       if (message.fromSessionId !== frame.senderSessionId || message.toSessionId !== this.peer.sessionId) {
         throw new Error("Pi Agent Swarm message identity does not match its authenticated frame");
       }
-      if (this.messageDedup.has(message.id, now)) {
+      // INV-34: Scope message deduplication to (senderSessionId, message.id) to prevent cross-peer collisions.
+      const dedupKey = `${frame.senderSessionId}:${message.id}`;
+      if (this.messageDedup.has(dedupKey, now) || this.restoredSeenIds.has(message.id)) {
         await this.respond(socket, frame, { kind: "ack", status: "duplicate" });
         return;
       }
@@ -518,18 +520,21 @@ export class SwarmTransport {
         await this.respond(socket, frame, policyError);
         return;
       }
-      if (this.pendingMessageIds.has(message.id) || this.inflightDeliveries >= MAX_INFLIGHT_DELIVERIES) {
-        await this.respond(socket, frame, {
-          kind: "ack",
-          status: "busy",
-          code: "target_busy",
-          error: this.pendingMessageIds.has(message.id)
-            ? "Target session is still delivering this message"
-            : "Target session has too many in-flight deliveries",
-        });
+      if (this.pendingMessageKeys.has(dedupKey) || this.inflightDeliveries >= MAX_INFLIGHT_DELIVERIES) {
+        await this.respond(
+          socket,
+          frame,
+          ackError(
+            "busy",
+            "target_busy",
+            this.pendingMessageKeys.has(dedupKey)
+              ? "Target session is still delivering this message"
+              : "Target session has too many in-flight deliveries",
+          ),
+        );
         return;
       }
-      this.pendingMessageIds.add(message.id);
+      this.pendingMessageKeys.add(dedupKey);
       this.inflightDeliveries += 1;
       if (message.mode === "kickoff") this.kickoffPending = true;
       try {
@@ -539,19 +544,18 @@ export class SwarmTransport {
           deliverySignal,
           "Pi Agent Swarm message delivery aborted",
         );
-        this.messageDedup.record(message.id, this.now());
+        this.messageDedup.record(dedupKey, this.now());
         if (message.mode === "kickoff") this.kickoffConsumed = true;
       } catch {
         if (signal.aborted || this.lifecycle.signal.aborted) throw abortError("Delivery aborted");
-        await this.respond(socket, frame, {
-          kind: "ack",
-          status: "rejected",
-          code: "delivery_failed",
-          error: "Target session rejected the message",
-        });
+        await this.respond(
+          socket,
+          frame,
+          ackError("rejected", "delivery_failed", "Target session rejected the message"),
+        );
         return;
       } finally {
-        this.pendingMessageIds.delete(message.id);
+        this.pendingMessageKeys.delete(dedupKey);
         this.inflightDeliveries -= 1;
         if (message.mode === "kickoff") this.kickoffPending = false;
       }
@@ -563,30 +567,16 @@ export class SwarmTransport {
 
   private messagePolicyError(message: SwarmMessage, kickoffCapability?: string): SwarmAckPayload | undefined {
     if (message.kind === "handoff" && !(this.options.authorizeHandoff?.(message) ?? false)) {
-      return {
-        kind: "ack",
-        status: "rejected",
-        code: "context_handoff",
-        error: "Target session is not the authorized handoff leader",
-      };
+      return ackError("rejected", "context_handoff", "Target session is not the authorized handoff leader");
     }
     if (message.kind === "shutdown" && !(this.options.authorizeShutdown?.(message) ?? false)) {
-      return {
-        kind: "ack",
-        status: "rejected",
-        code: "shutdown_unauthorized",
-        error: "Sender is not authorized to shut down this session",
-      };
+      return ackError("rejected", "shutdown_unauthorized", "Sender is not authorized to shut down this session");
     }
     if (message.mode === "request" && !this.peer.acceptsRequests) {
-      const lifecycleRejection = this.options.rejectRequest?.(message);
-      if (lifecycleRejection) return lifecycleRejection;
-      return {
-        kind: "ack",
-        status: "rejected",
-        code: "requests_disabled",
-        error: "Target session does not allow agent requests",
-      };
+      return (
+        this.options.rejectRequest?.(message) ??
+        ackError("rejected", "requests_disabled", "Target session does not allow agent requests")
+      );
     }
     if (message.mode === "kickoff") {
       if (
@@ -594,20 +584,10 @@ export class SwarmTransport {
         message.launchId !== this.peer.launchId ||
         !secretEqual(kickoffCapability, this.options.kickoffCapability)
       ) {
-        return {
-          kind: "ack",
-          status: "rejected",
-          code: "launch_mismatch",
-          error: "Launch kickoff does not match the target session",
-        };
+        return ackError("rejected", "launch_mismatch", "Launch kickoff does not match the target session");
       }
       if (this.kickoffConsumed || this.kickoffPending) {
-        return {
-          kind: "ack",
-          status: "rejected",
-          code: "kickoff_consumed",
-          error: "Launch kickoff has already been consumed",
-        };
+        return ackError("rejected", "kickoff_consumed", "Launch kickoff has already been consumed");
       }
     }
     return undefined;
@@ -642,43 +622,76 @@ export class SwarmTransport {
     throwIfAborted(signal, "Pi Agent Swarm peer discovery aborted");
     const records: ManifestRecord[] = [];
     const issues: SwarmDiscoveryIssue[] = [];
+    const seenPaths = new Set<string>();
+    const currentUid = typeof process.getuid === "function" ? BigInt(process.getuid()) : undefined;
     let scannedEntries = 0;
     let saturated = false;
-    const directory = await opendir(paths.directory);
-    try {
-      for await (const entry of directory) {
-        throwIfAborted(signal, "Pi Agent Swarm peer discovery aborted");
-        if (scannedEntries >= MAX_RUNTIME_SCAN_ENTRIES) {
-          saturated = true;
-          addIssue(issues, { code: "scan_saturated" });
-          break;
-        }
-        scannedEntries += 1;
-        if (!entry.isFile()) continue;
-        const endpointId = endpointIdFromManifestName(entry.name);
-        if (!endpointId) {
-          if (entry.name.endsWith(".json")) addIssue(issues, { code: "invalid_manifest" });
-          continue;
-        }
-        if (records.length >= MAX_DISCOVERY_MANIFESTS) {
-          saturated = true;
-          addIssue(issues, { code: "scan_saturated" });
-          continue;
-        }
-        try {
-          records.push(
-            await readManifest(paths.directory, resolve(paths.directory, entry.name), endpointId, this.options.group),
-          );
-        } catch {
-          addIssue(issues, { code: "invalid_manifest", endpointId });
-        }
+
+    for (const entry of readdirSync(paths.directory, { withFileTypes: true })) {
+      throwIfAborted(signal, "Pi Agent Swarm peer discovery aborted");
+      if (scannedEntries >= MAX_RUNTIME_SCAN_ENTRIES) {
+        saturated = true;
+        addIssue(issues, { code: "scan_saturated" });
+        break;
       }
-    } finally {
-      await directory.close().catch(() => undefined);
+      scannedEntries += 1;
+      if (!entry.isFile()) continue;
+      const endpointId = endpointIdFromManifestName(entry.name);
+      if (!endpointId) {
+        if (entry.name.endsWith(".json")) addIssue(issues, { code: "invalid_manifest" });
+        continue;
+      }
+      if (records.length >= MAX_DISCOVERY_MANIFESTS) {
+        saturated = true;
+        addIssue(issues, { code: "scan_saturated" });
+        continue;
+      }
+      const manifestPath = join(paths.directory, entry.name);
+      seenPaths.add(manifestPath);
+      try {
+        const cached = this.tryReadCachedManifest(manifestPath, currentUid);
+        if (cached) {
+          records.push(cached);
+          continue;
+        }
+        const loaded = await readManifest(paths.directory, manifestPath, endpointId, this.options.group, currentUid);
+        this.manifestCache.set(manifestPath, loaded);
+        records.push(loaded.record);
+      } catch {
+        this.manifestCache.delete(manifestPath);
+        addIssue(issues, { code: "invalid_manifest", endpointId });
+      }
     }
+
+    for (const cachedPath of this.manifestCache.keys()) {
+      if (!seenPaths.has(cachedPath)) this.manifestCache.delete(cachedPath);
+    }
+
     throwIfAborted(signal, "Pi Agent Swarm peer discovery aborted");
     records.sort((left, right) => left.manifest.endpointId.localeCompare(right.manifest.endpointId));
     return { records, issues, scannedEntries, saturated };
+  }
+
+  private tryReadCachedManifest(manifestPath: string, currentUid: bigint | undefined): ManifestRecord | undefined {
+    const cached = this.manifestCache.get(manifestPath);
+    if (!cached) return undefined;
+    const info = lstatSync(manifestPath, { bigint: true });
+    assertPrivateManifestStats(info, currentUid);
+    if (
+      cached.dev !== info.dev ||
+      cached.ino !== info.ino ||
+      cached.mtimeMs !== info.mtimeMs ||
+      cached.ctimeMs !== info.ctimeMs ||
+      cached.size !== info.size ||
+      cached.mode !== info.mode ||
+      cached.uid !== info.uid
+    ) {
+      return undefined;
+    }
+    const socketIdentity = verifyPrivateSocketSync(cached.record.socketPath, currentUid);
+    if (socketIdentity) cached.record.socketIdentity = socketIdentity;
+    else delete cached.record.socketIdentity;
+    return cached.record;
   }
 
   private async request(
@@ -746,13 +759,12 @@ export class SwarmTransport {
         }
       }),
     );
-    if (live.length > 1) {
-      throw new Error(`Pi Agent Swarm session ${targetSessionId} has conflicting live endpoints`);
-    }
+    if (live.length > 1) throw new Error(`Pi Agent Swarm session ${targetSessionId} has conflicting live endpoints`);
     return live[0];
   }
 
   private async removeStaleRecord(record: ManifestRecord): Promise<void> {
+    this.manifestCache.delete(record.manifestPath);
     try {
       const current = await readBoundedUtf8(record.manifestPath, MAX_MANIFEST_BYTES);
       if (current !== record.raw) return;
@@ -782,7 +794,8 @@ export class SwarmTransport {
     if (server) await closeSocketServer(server);
     await Promise.allSettled([...this.pendingTasks]);
     this.pendingTasks.clear();
-    this.pendingMessageIds.clear();
+    this.pendingMessageKeys.clear();
+    this.manifestCache.clear();
     this.kickoffPending = false;
     this.inflightDeliveries = 0;
     const paths = this.paths;
@@ -792,18 +805,59 @@ export class SwarmTransport {
   }
 }
 
+function ackError(status: "rejected" | "busy", code: SwarmAckCode, error: string): SwarmAckPayload {
+  return { kind: "ack", status, code, error };
+}
+
 async function assertEndpointPathsAvailable(paths: EndpointPaths): Promise<void> {
   for (const path of [paths.manifestPath, paths.socketPath]) {
     try {
       await lstat(path);
       throw new Error("Pi Agent Swarm endpoint identity is already in use");
     } catch (error) {
-      if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
-        continue;
-      }
+      if (isMissingError(error)) continue;
       throw error;
     }
   }
+}
+
+function assertPrivateOwnerAndMode(
+  info: { uid: bigint; mode: bigint },
+  currentUid: bigint | undefined,
+  label: string,
+): void {
+  if (currentUid !== undefined && info.uid !== currentUid) {
+    throw new Error(`Pi Agent Swarm endpoint ${label} has another owner`);
+  }
+  if ((Number(info.mode) & 0o777) !== 0o600) {
+    throw new Error(`Pi Agent Swarm endpoint ${label} permissions are not private`);
+  }
+}
+
+function assertPrivateManifestStats(
+  info: { isSymbolicLink(): boolean; isFile(): boolean; size: bigint; uid: bigint; mode: bigint },
+  currentUid: bigint | undefined,
+): void {
+  if (info.isSymbolicLink() || !info.isFile() || info.size > BigInt(MAX_MANIFEST_BYTES)) {
+    throw new Error("Pi Agent Swarm endpoint manifest is invalid");
+  }
+  assertPrivateOwnerAndMode(info, currentUid, "manifest");
+}
+
+function verifyPrivateSocketSync(
+  socketPath: string,
+  currentUid: bigint | undefined,
+): { dev: bigint; ino: bigint } | undefined {
+  let socketInfo: ReturnType<typeof lstatSync> & { dev: bigint; ino: bigint; uid: bigint; mode: bigint };
+  try {
+    socketInfo = lstatSync(socketPath, { bigint: true }) as typeof socketInfo;
+  } catch (error) {
+    if (isMissingError(error)) return undefined;
+    throw error;
+  }
+  if (!socketInfo.isSocket()) throw new Error("Pi Agent Swarm endpoint path is not a Unix socket");
+  assertPrivateOwnerAndMode(socketInfo, currentUid, "socket");
+  return { dev: socketInfo.dev, ino: socketInfo.ino };
 }
 
 async function readManifest(
@@ -811,20 +865,13 @@ async function readManifest(
   manifestPath: string,
   endpointId: string,
   group: SwarmGroup,
-): Promise<ManifestRecord> {
+  currentUid: bigint | undefined,
+): Promise<CachedManifestEntry> {
   assertOwnedPath(directory, manifestPath, ".json");
   const handle = await open(manifestPath, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const info = await handle.stat({ bigint: true });
-    if (!info.isFile() || info.size > BigInt(MAX_MANIFEST_BYTES)) {
-      throw new Error("Pi Agent Swarm endpoint manifest is invalid");
-    }
-    if (typeof process.getuid === "function" && Number(info.uid) !== process.getuid()) {
-      throw new Error("Pi Agent Swarm endpoint manifest has another owner");
-    }
-    if ((Number(info.mode) & 0o777) !== 0o600) {
-      throw new Error("Pi Agent Swarm endpoint manifest permissions are not private");
-    }
+    assertPrivateManifestStats(info, currentUid);
     const raw = await readBoundedHandleUtf8(handle, MAX_MANIFEST_BYTES);
     const manifest = verifySignedEndpointManifest(JSON.parse(raw) as unknown, group.secret, {
       expectedGroupId: group.id,
@@ -834,22 +881,16 @@ async function readManifest(
     if (dirname(resolve(socketPath)) !== resolve(directory)) {
       throw new Error("Pi Agent Swarm endpoint socket path is invalid");
     }
-    const socketInfo = await lstat(socketPath, { bigint: true }).catch(() => undefined);
-    if (socketInfo) {
-      if (!socketInfo.isSocket()) throw new Error("Pi Agent Swarm endpoint path is not a Unix socket");
-      if (typeof process.getuid === "function" && Number(socketInfo.uid) !== process.getuid()) {
-        throw new Error("Pi Agent Swarm endpoint socket has another owner");
-      }
-      if ((Number(socketInfo.mode) & 0o777) !== 0o600) {
-        throw new Error("Pi Agent Swarm endpoint socket permissions are not private");
-      }
-    }
+    const socketIdentity = verifyPrivateSocketSync(socketPath, currentUid);
     return {
-      manifest,
-      manifestPath,
-      socketPath,
-      raw,
-      ...(socketInfo ? { socketIdentity: { dev: socketInfo.dev, ino: socketInfo.ino } } : {}),
+      dev: info.dev,
+      ino: info.ino,
+      mtimeMs: info.mtimeMs,
+      ctimeMs: info.ctimeMs,
+      size: info.size,
+      mode: info.mode,
+      uid: info.uid,
+      record: { manifest, manifestPath, socketPath, raw, ...(socketIdentity ? { socketIdentity } : {}) },
     };
   } finally {
     await handle.close();
@@ -895,15 +936,6 @@ function randomId(prefix: string): string {
   return `${prefix}_${randomBytes(12).toString("hex")}`;
 }
 
-function combineSignals(...signals: Array<AbortSignal | undefined>): AbortSignal {
-  const concrete = signals.filter((signal): signal is AbortSignal => signal !== undefined);
-  return concrete.length === 0
-    ? new AbortController().signal
-    : concrete.length === 1
-      ? concrete[0]
-      : AbortSignal.any(concrete);
-}
-
 function deadlineSignal(milliseconds: number, message: string): { signal: AbortSignal; dispose(): void } {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(abortError(message)), milliseconds);
@@ -937,20 +969,6 @@ function raceWithSignal<T>(task: Promise<T>, signal: AbortSignal, message: strin
   });
 }
 
-function throwIfAborted(signal: AbortSignal | undefined, message: string): void {
-  if (signal?.aborted) throw abortError(message);
-}
-
-function abortError(message: string): Error {
-  const error = new Error(message);
-  error.name = "AbortError";
-  return error;
-}
-
 function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === "AbortError";
-}
-
-function assertPositiveDuration(value: number, label: string): void {
-  if (!Number.isFinite(value) || value < 1) throw new Error(`${label} is invalid`);
 }

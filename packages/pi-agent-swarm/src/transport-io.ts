@@ -2,7 +2,10 @@ import { constants } from "node:fs";
 import { type FileHandle, open } from "node:fs/promises";
 import { createConnection, type Server, type Socket } from "node:net";
 import { TextDecoder } from "node:util";
+import { abortError } from "./internal-utils.js";
 import { JsonLineDecoder, MAX_FRAME_BYTES, type SignedSwarmFrame } from "./protocol.js";
+
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
 
 export function requestFrame(
   endpointPath: string,
@@ -121,7 +124,7 @@ export async function readBoundedHandleUtf8(handle: FileHandle, maximum: number)
     offset += bytesRead;
   }
   if (offset > maximum) throw new Error("Pi Agent Swarm endpoint manifest is too large");
-  return new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, offset));
+  return UTF8_DECODER.decode(buffer.subarray(0, offset));
 }
 
 export class SwarmEndpointError extends Error {
@@ -144,12 +147,6 @@ export function isDeadEndpointError(error: unknown): boolean {
   );
 }
 
-function abortError(message: string): Error {
-  const error = new Error(message);
-  error.name = "AbortError";
-  return error;
-}
-
-function assertPositiveDuration(value: number, label: string): void {
+export function assertPositiveDuration(value: number, label: string): void {
   if (!Number.isFinite(value) || value < 1) throw new Error(`${label} is invalid`);
 }

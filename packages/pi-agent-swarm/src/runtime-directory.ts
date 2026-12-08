@@ -1,7 +1,9 @@
 import { randomBytes } from "node:crypto";
+import { lstatSync } from "node:fs";
 import { chmod, lstat, mkdir, open, opendir, realpath, rename, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { isMissingError } from "./internal-utils.js";
 
 export const MAX_UNIX_SOCKET_PATH_BYTES = 103;
 export const MAX_MANIFEST_BYTES = 8 * 1024;
@@ -13,6 +15,15 @@ const SAFE_SOCKET_NAME = /^([a-f0-9]{24})\.sock$/u;
 const SAFE_MANIFEST_NAME = /^([a-f0-9]{24})\.json$/u;
 const SAFE_TEMPORARY_NAME = /^\.([a-f0-9]{24})\.json\.[a-f0-9]{16}\.tmp$/u;
 const SAFE_LAUNCHER_NAME = /^launch-[a-f0-9]{16}\.sh$/u;
+const MAX_VERIFIED_DIR_CACHE = 128;
+
+interface VerifiedDirEntry {
+  dev: number;
+  ino: number;
+  uid: number;
+}
+
+const verifiedPrivateDirs = new Map<string, VerifiedDirEntry>();
 
 export interface RuntimeDirectoryOptions {
   baseDirectory?: string;
@@ -132,8 +143,7 @@ export async function cleanupStaleRuntimeEntries(directory: string, now = Date.n
   for (const name of names) {
     const socketMatch = SAFE_SOCKET_NAME.exec(name);
     if (socketMatch) {
-      const manifestPath = join(directory, `${socketMatch[1]}.json`);
-      if (!(await pathExists(manifestPath))) {
+      if (!names.has(`${socketMatch[1]}.json`) && !(await pathExists(join(directory, `${socketMatch[1]}.json`)))) {
         if (await removeStaleOwnedEntry(directory, name, "socket", now)) removedSockets += 1;
       }
       continue;
@@ -195,21 +205,56 @@ async function removeStaleOwnedEntry(
     await rm(path);
     return true;
   } catch (error) {
-    if (isMissing(error)) return false;
+    if (isMissingError(error)) return false;
     throw error;
   }
 }
 
+function isCachedPrivateDirValid(path: string): boolean {
+  const cached = verifiedPrivateDirs.get(path);
+  if (!cached) return false;
+  try {
+    const info = lstatSync(path);
+    if (
+      !info.isSymbolicLink() &&
+      info.isDirectory() &&
+      info.dev === cached.dev &&
+      info.ino === cached.ino &&
+      info.uid === cached.uid &&
+      (info.mode & 0o777) === 0o700
+    ) {
+      return true;
+    }
+  } catch {
+    // Fall through to full verification / creation on error or deletion.
+  }
+  verifiedPrivateDirs.delete(path);
+  return false;
+}
+
+function cacheVerifiedDir(path: string, dev: number, ino: number, uid: number): void {
+  if (verifiedPrivateDirs.size >= MAX_VERIFIED_DIR_CACHE) {
+    const oldest = verifiedPrivateDirs.keys().next().value as string | undefined;
+    if (oldest !== undefined) verifiedPrivateDirs.delete(oldest);
+  }
+  verifiedPrivateDirs.set(path, { dev, ino, uid });
+}
+
+function assertDirEntry(info: { isSymbolicLink(): boolean; isDirectory(): boolean; uid: number }): void {
+  if (info.isSymbolicLink()) throw new Error("Pi Agent Swarm runtime directory is a symbolic link");
+  if (!info.isDirectory()) throw new Error("Pi Agent Swarm runtime path is not a directory");
+  assertOwner(info.uid);
+}
+
 async function ensurePrivateDirectory(path: string): Promise<void> {
+  if (isCachedPrivateDirValid(path)) return;
   try {
     const info = await lstat(path);
-    if (info.isSymbolicLink()) throw new Error("Pi Agent Swarm runtime directory is a symbolic link");
-    if (!info.isDirectory()) throw new Error("Pi Agent Swarm runtime path is not a directory");
-    assertOwner(info.uid);
+    assertDirEntry(info);
     if ((info.mode & 0o777) !== 0o700) await chmod(path, 0o700);
     await assertPrivateDirectory(path);
   } catch (error) {
-    if (!isMissing(error)) throw error;
+    if (!isMissingError(error)) throw error;
     await mkdir(path, { recursive: true, mode: 0o700 });
     await chmod(path, 0o700);
     await assertPrivateDirectory(path);
@@ -217,16 +262,13 @@ async function ensurePrivateDirectory(path: string): Promise<void> {
 }
 
 async function assertPrivateDirectory(path: string): Promise<void> {
+  if (isCachedPrivateDirValid(path)) return;
   const info = await lstat(path);
-  if (info.isSymbolicLink()) throw new Error("Pi Agent Swarm runtime directory is a symbolic link");
-  if (!info.isDirectory()) throw new Error("Pi Agent Swarm runtime path is not a directory");
-  assertOwner(info.uid);
-  if ((info.mode & 0o777) !== 0o700) {
-    throw new Error("Pi Agent Swarm runtime directory permissions are not private");
-  }
+  assertDirEntry(info);
+  if ((info.mode & 0o777) !== 0o700) throw new Error("Pi Agent Swarm runtime directory permissions are not private");
   const resolved = await realpath(path);
-  const resolvedInfo = await stat(resolved);
-  assertOwner(resolvedInfo.uid);
+  assertOwner((await stat(resolved)).uid);
+  cacheVerifiedDir(path, info.dev, info.ino, info.uid);
 }
 
 function assertOwner(uid: number): void {
@@ -239,11 +281,7 @@ async function pathExists(path: string): Promise<boolean> {
     await lstat(path);
     return true;
   } catch (error) {
-    if (isMissing(error)) return false;
+    if (isMissingError(error)) return false;
     throw error;
   }
-}
-
-function isMissing(error: unknown): boolean {
-  return Boolean(error && typeof error === "object" && "code" in error && error.code === "ENOENT");
 }

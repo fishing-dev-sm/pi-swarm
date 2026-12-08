@@ -1,4 +1,5 @@
 import { type ContextRecyclingLaunch, normalizeContextRecyclingPolicy } from "./context-recycling.js";
+import { isRecord } from "./internal-utils.js";
 import type { WorkerRole } from "./profiles.js";
 
 type SwarmThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -73,9 +74,9 @@ export function consumeLaunchEnvelope(environment: NodeJS.ProcessEnv = process.e
   if (thinking !== undefined && !THINKING_LEVELS.has(thinking as SwarmThinkingLevel)) {
     throw new Error("Pi Agent Swarm launch thinking level is invalid");
   }
-  const role = parseRole(values.PI_SWARM_ROLE);
+  const role = parseEnum(values.PI_SWARM_ROLE, VALID_ROLES, "role");
   const profile = optionalBounded(values.PI_SWARM_PROFILE, "profile", 64);
-  const runtime = parseRuntime(values.PI_SWARM_RUNTIME);
+  const runtime = parseEnum(values.PI_SWARM_RUNTIME, VALID_RUNTIMES, "runtime");
   const runtimeModel = optionalBounded(values.PI_SWARM_RUNTIME_MODEL, "runtime model", 200);
   if (runtime === "agy" && !runtimeModel) {
     throw new Error("Pi Agent Swarm launch runtime model is required for agy runtime");
@@ -141,36 +142,35 @@ function parseContextRecycling(value: string | undefined): ContextRecyclingLaunc
   } catch {
     throw new Error("Pi Agent Swarm launch context recycling policy is invalid");
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+  if (!isRecord(parsed)) {
     throw new Error("Pi Agent Swarm launch context recycling policy is invalid");
   }
-  const candidate = parsed as Record<string, unknown>;
   const allowed = ["lineageId", "generation", "replacementCount", "policy", "handoffPath"];
-  if (Object.keys(candidate).some((key) => !allowed.includes(key))) {
+  if (Object.keys(parsed).some((key) => !allowed.includes(key))) {
     throw new Error("Pi Agent Swarm launch context recycling policy is invalid");
   }
-  const lineageId = safeId(candidate.lineageId as string | undefined, "lineage id");
-  if (!Number.isInteger(candidate.generation) || (candidate.generation as number) < 1) {
+  const lineageId = safeId(parsed.lineageId as string | undefined, "lineage id");
+  if (!Number.isInteger(parsed.generation) || (parsed.generation as number) < 1) {
     throw new Error("Pi Agent Swarm launch context recycling generation is invalid");
   }
-  if (!Number.isInteger(candidate.replacementCount) || (candidate.replacementCount as number) < 0) {
+  if (!Number.isInteger(parsed.replacementCount) || (parsed.replacementCount as number) < 0) {
     throw new Error("Pi Agent Swarm launch context recycling replacement count is invalid");
   }
-  const handoffPath = optionalBounded(candidate.handoffPath as string | undefined, "context handoff path", 4096);
-  if ((candidate.generation === 1) !== (handoffPath === undefined)) {
+  const handoffPath = optionalBounded(parsed.handoffPath as string | undefined, "context handoff path", 4096);
+  if ((parsed.generation === 1) !== (handoffPath === undefined)) {
     throw new Error("Pi Agent Swarm launch context handoff path is inconsistent");
   }
-  const policy = normalizeContextRecyclingPolicy(candidate.policy);
+  const policy = normalizeContextRecyclingPolicy(parsed.policy);
   if (
-    candidate.generation !== (candidate.replacementCount as number) + 1 ||
-    (candidate.replacementCount as number) > policy.maxReplacements
+    parsed.generation !== (parsed.replacementCount as number) + 1 ||
+    (parsed.replacementCount as number) > policy.maxReplacements
   ) {
     throw new Error("Pi Agent Swarm launch context recycling generation is inconsistent");
   }
   return {
     lineageId,
-    generation: candidate.generation as number,
-    replacementCount: candidate.replacementCount as number,
+    generation: parsed.generation as number,
+    replacementCount: parsed.replacementCount as number,
     policy,
     ...(handoffPath ? { handoffPath } : {}),
   };
@@ -198,16 +198,10 @@ function optionalBounded(value: string | undefined, label: string, maxBytes: num
   return value === undefined ? undefined : bounded(value, label, maxBytes);
 }
 
-function parseRole(value: string | undefined): WorkerRole | undefined {
+function parseEnum<T extends string>(value: string | undefined, valid: ReadonlySet<T>, label: string): T | undefined {
   if (value === undefined) return undefined;
-  if (!VALID_ROLES.has(value as WorkerRole)) throw new Error("Pi Agent Swarm launch role is invalid");
-  return value as WorkerRole;
-}
-
-function parseRuntime(value: string | undefined): "pi" | "agy" | undefined {
-  if (value === undefined) return undefined;
-  if (!VALID_RUNTIMES.has(value as "pi" | "agy")) throw new Error("Pi Agent Swarm launch runtime is invalid");
-  return value as "pi" | "agy";
+  if (!valid.has(value as T)) throw new Error(`Pi Agent Swarm launch ${label} is invalid`);
+  return value as T;
 }
 
 function parseReadableDirs(value: string | undefined): string[] | undefined {

@@ -1,5 +1,6 @@
 import { type Api, type AssistantMessage, contentText, type Model } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { isRecord } from "./internal-utils.js";
 import { safeTerminalLine } from "./text.js";
 
 /** Prefix applied to auto-generated session names, replacing the MANAGER-<id> default. */
@@ -282,8 +283,4 @@ function cleanTitleCandidate(raw: string): string | undefined {
 
 function isProxyOrToolNoise(line: string): boolean {
   return PROXY_STATUS_LINE_PATTERN.test(line) || ACP_MARKER_PATTERN.test(line);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

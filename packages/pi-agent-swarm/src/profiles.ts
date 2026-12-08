@@ -1,7 +1,9 @@
 import { type Dirent, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
+import { performance } from "node:perf_hooks";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { errorMessage, isMissingError, isRecord } from "./internal-utils.js";
 
 export type WorkerRole = "implementer" | "researcher" | "reviewer";
 export type SwarmRole = "solo" | "lead" | WorkerRole;
@@ -16,29 +18,41 @@ export function isWorkerRole(role: SwarmRole): role is WorkerRole {
   return role === "implementer" || role === "researcher" || role === "reviewer";
 }
 
-const ALLOWED_TOP_LEVEL_KEYS = new Set([
-  "schemaVersion",
-  "id",
-  "summary",
-  "budgetTier",
-  "orchestration",
-  "detect",
-  "noDefaultSkills",
-  "mcpProfiles",
-  "extraExtensions",
-  "skills",
-  "appendSystemPrompt",
-  "defaultModel",
-  "reviewerProfile",
-  "readonlyOverlay",
-  "resources",
-  "cliEnvVariants",
-  "cliRequirements",
-]);
+const ALLOWED_TOP_LEVEL_KEYS = new Set(
+  "schemaVersion id summary budgetTier orchestration detect noDefaultSkills mcpProfiles extraExtensions skills appendSystemPrompt defaultModel reviewerProfile readonlyOverlay resources cliEnvVariants cliRequirements".split(
+    " ",
+  ),
+);
 
 const FORBIDDEN_CWD_KEYS = new Set(["cwd", "defaultCwd", "workingDirectory", "workdir"]);
 const PROFILE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
 const MCP_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
+const MAX_CATALOG_CACHE_ENTRIES = 32;
+const CATALOG_FILE_REVALIDATE_MS = 1_000;
+
+interface CachedFileMeta {
+  path: string;
+  dev: number;
+  ino: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  size: number;
+}
+
+interface CachedProfileDirEntry {
+  dev: number;
+  ino: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  size: number;
+  fileCount: number;
+  fileMetas: CachedFileMeta[];
+  docs: Map<string, SwarmProfileDocument>;
+  warnings: string[];
+  verifiedAt: number;
+}
+
+const profileDirCache = new Map<string, CachedProfileDirEntry>();
 
 export type ProfileResourceProbe =
   | {
@@ -244,17 +258,13 @@ export function validateProfileDocument(raw: unknown, expectedId?: string): Swar
     reviewerProfile = trimmedReviewer;
   }
 
-  const detect = normalizeDetect(raw.detect);
-  const readonlyOverlay = normalizeReadonlyOverlay(raw.readonlyOverlay);
-  const resources = normalizeResources(raw.resources);
-
   return {
     schemaVersion: 1,
     id: raw.id,
     summary: raw.summary.trim(),
     budgetTier,
     orchestration,
-    detect,
+    detect: normalizeDetect(raw.detect),
     noDefaultSkills: raw.noDefaultSkills ?? false,
     mcpProfiles,
     extraExtensions,
@@ -262,32 +272,54 @@ export function validateProfileDocument(raw: unknown, expectedId?: string): Swar
     appendSystemPrompt,
     defaultModel,
     reviewerProfile,
-    readonlyOverlay,
-    resources,
+    readonlyOverlay: normalizeReadonlyOverlay(raw.readonlyOverlay),
+    resources: normalizeResources(raw.resources),
   };
 }
 
-export function loadProfileCatalog(options: LoadProfileCatalogOptions = {}): ProfileCatalog {
-  const profilesDir = defaultProfilesDirectory(options.profilesDir);
-  const profiles = new Map<string, SwarmProfileDocument>([["default", { ...BUILTIN_DEFAULT_PROFILE }]]);
-  const warnings: string[] = [];
-  const allowedSet = options.allowedProfiles ? new Set(options.allowedProfiles) : undefined;
+function loadRawProfileDirectory(profilesDir: string): {
+  docs: Map<string, SwarmProfileDocument>;
+  warnings: string[];
+} {
+  let dirStat: ReturnType<typeof lstatSync>;
+  try {
+    dirStat = lstatSync(profilesDir);
+  } catch (error) {
+    profileDirCache.delete(profilesDir);
+    if (isMissingError(error)) return { docs: new Map(), warnings: [] };
+    return { docs: new Map(), warnings: [`Unable to read profilesDir ${profilesDir}: ${errorMessage(error)}`] };
+  }
 
-  if (!existsSync(profilesDir)) {
-    return { profilesDir, profiles, warnings };
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    profileDirCache.delete(profilesDir);
+    return {
+      docs: new Map(),
+      warnings: [`Ignored profilesDir ${profilesDir}: must be a regular directory`],
+    };
+  }
+
+  const cached = profileDirCache.get(profilesDir);
+  if (
+    cached &&
+    cached.dev === dirStat.dev &&
+    cached.ino === dirStat.ino &&
+    cached.mtimeMs === dirStat.mtimeMs &&
+    cached.ctimeMs === dirStat.ctimeMs &&
+    cached.size === dirStat.size
+  ) {
+    const now = performance.now();
+    if (now - cached.verifiedAt < CATALOG_FILE_REVALIDATE_MS || areCachedFilesUnchanged(cached.fileMetas)) {
+      cached.verifiedAt = now;
+      return { docs: cached.docs, warnings: cached.warnings };
+    }
   }
 
   let realProfilesDir: string;
   try {
-    const dirStat = lstatSync(profilesDir);
-    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
-      warnings.push(`Ignored profilesDir ${profilesDir}: must be a regular directory`);
-      return { profilesDir, profiles, warnings };
-    }
     realProfilesDir = realpathSync(profilesDir);
   } catch (error) {
-    warnings.push(`Unable to read profilesDir ${profilesDir}: ${formatError(error)}`);
-    return { profilesDir, profiles, warnings };
+    profileDirCache.delete(profilesDir);
+    return { docs: new Map(), warnings: [`Unable to read profilesDir ${profilesDir}: ${errorMessage(error)}`] };
   }
 
   let entries: string[];
@@ -296,9 +328,13 @@ export function loadProfileCatalog(options: LoadProfileCatalogOptions = {}): Pro
       .filter((name) => name.endsWith(".json"))
       .sort();
   } catch (error) {
-    warnings.push(`Unable to list profilesDir ${realProfilesDir}: ${formatError(error)}`);
-    return { profilesDir, profiles, warnings };
+    profileDirCache.delete(profilesDir);
+    return { docs: new Map(), warnings: [`Unable to list profilesDir ${realProfilesDir}: ${errorMessage(error)}`] };
   }
+
+  const docs = new Map<string, SwarmProfileDocument>();
+  const warnings: string[] = [];
+  const fileMetas: CachedFileMeta[] = [];
 
   for (const filename of entries) {
     const expectedId = filename.slice(0, -".json".length);
@@ -306,7 +342,6 @@ export function loadProfileCatalog(options: LoadProfileCatalogOptions = {}): Pro
       warnings.push(`Ignored ${filename}: "default" is reserved`);
       continue;
     }
-    if (allowedSet && !allowedSet.has(expectedId)) continue;
     const candidatePath = join(realProfilesDir, filename);
     try {
       const realFile = realpathSync(candidatePath);
@@ -318,11 +353,97 @@ export function loadProfileCatalog(options: LoadProfileCatalogOptions = {}): Pro
       if (!fileStat.isFile()) {
         throw new Error("not a regular file");
       }
+      fileMetas.push({
+        path: candidatePath,
+        dev: fileStat.dev,
+        ino: fileStat.ino,
+        mtimeMs: fileStat.mtimeMs,
+        ctimeMs: fileStat.ctimeMs,
+        size: fileStat.size,
+      });
       const parsed = JSON.parse(readFileSync(realFile, "utf8")) as unknown;
       const doc = validateProfileDocument(parsed, expectedId);
-      profiles.set(doc.id, doc);
+      docs.set(doc.id, doc);
     } catch (error) {
-      warnings.push(`Rejected profile ${filename}: ${formatError(error)}`);
+      warnings.push(`Rejected profile ${filename}: ${errorMessage(error)}`);
+    }
+  }
+
+  if (profileDirCache.size >= MAX_CATALOG_CACHE_ENTRIES) {
+    const oldest = profileDirCache.keys().next().value as string | undefined;
+    if (oldest !== undefined) profileDirCache.delete(oldest);
+  }
+  profileDirCache.set(profilesDir, {
+    dev: dirStat.dev,
+    ino: dirStat.ino,
+    mtimeMs: dirStat.mtimeMs,
+    ctimeMs: dirStat.ctimeMs,
+    size: dirStat.size,
+    fileCount: entries.length,
+    fileMetas,
+    docs,
+    warnings,
+    verifiedAt: performance.now(),
+  });
+  return { docs, warnings };
+}
+
+function areCachedFilesUnchanged(metas: readonly CachedFileMeta[]): boolean {
+  for (const meta of metas) {
+    try {
+      const s = lstatSync(meta.path);
+      if (
+        !s.isFile() ||
+        s.dev !== meta.dev ||
+        s.ino !== meta.ino ||
+        s.mtimeMs !== meta.mtimeMs ||
+        s.ctimeMs !== meta.ctimeMs ||
+        s.size !== meta.size
+      ) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function loadProfileCatalog(options: LoadProfileCatalogOptions = {}): ProfileCatalog {
+  const profilesDir = defaultProfilesDirectory(options.profilesDir);
+  const raw = loadRawProfileDirectory(profilesDir);
+  const warnings = [...raw.warnings];
+  if (!options.allowedProfiles) {
+    const profiles = new Map<string, SwarmProfileDocument>(raw.docs);
+    profiles.set("default", { ...BUILTIN_DEFAULT_PROFILE });
+    return { profilesDir, profiles, warnings };
+  }
+
+  const profiles = new Map<string, SwarmProfileDocument>([["default", { ...BUILTIN_DEFAULT_PROFILE }]]);
+
+  const allowedSet = new Set(options.allowedProfiles);
+  for (const [id, doc] of raw.docs) {
+    if (allowedSet.has(id)) profiles.set(id, doc);
+  }
+
+  // INV-24: Auto-include companion QC profiles for allowed design profiles so allowedProfiles
+  // never silently disables a configured or convention-paired final-draft QC gate.
+  for (const [id, doc] of [...profiles.entries()]) {
+    if (id === "default") continue;
+    const explicitQc = doc.reviewerProfile && doc.reviewerProfile !== id ? doc.reviewerProfile : undefined;
+    if (explicitQc) {
+      const qcDoc = raw.docs.get(explicitQc);
+      if (qcDoc) {
+        profiles.set(explicitQc, qcDoc);
+      } else {
+        warnings.push(`Profile "${id}" references companion QC profile "${explicitQc}", which is missing.`);
+      }
+      continue;
+    }
+    const conventionQc = `${id}_qc`;
+    const conventionDoc = raw.docs.get(conventionQc);
+    if (conventionDoc) {
+      profiles.set(conventionQc, conventionDoc);
     }
   }
 
@@ -356,21 +477,39 @@ export function listDesignQcPairs(catalog: ProfileCatalog): ProfileDesignQcPair[
   return pairs;
 }
 
-export function resolveQcTargetProfile(profileId: string, catalog: ProfileCatalog): string | undefined {
+export function resolveQcTargetProfiles(profileId: string, catalog: ProfileCatalog): string[] {
   const normalized = profileId.trim();
-  if (!normalized || normalized === "default") return undefined;
+  if (!normalized || normalized === "default") return [];
+  const targets: string[] = [];
   for (const pair of listDesignQcPairs(catalog)) {
     if (pair.qcProfileId === normalized) {
-      return pair.designProfileId;
+      targets.push(pair.designProfileId);
     }
   }
-  return undefined;
+  return targets;
+}
+
+export function resolveQcTargetProfile(
+  profileId: string,
+  catalog: ProfileCatalog,
+  preferredTarget?: string,
+): string | undefined {
+  const targets = resolveQcTargetProfiles(profileId, catalog);
+  if (targets.length === 0) return undefined;
+  const preferred = preferredTarget?.trim();
+  if (preferred && targets.includes(preferred)) return preferred;
+  return targets[0];
 }
 
 export function isDedicatedQcProfile(doc: SwarmProfileDocument, catalog: ProfileCatalog): boolean {
   if (doc.readonlyOverlay?.denyAsReviewer) return false;
-  if (!resolveQcTargetProfile(doc.id, catalog)) return false;
+  if (resolveQcTargetProfiles(doc.id, catalog).length === 0) return false;
   return doc.mcpProfiles.length === 0 && doc.resources.length === 0;
+}
+
+function shouldAllowVerificationCli(doc: SwarmProfileDocument, catalog: ProfileCatalog): boolean {
+  const overlay = doc.readonlyOverlay;
+  return overlay?.allowBash === true || (overlay?.allowBash !== false && isDedicatedQcProfile(doc, catalog));
 }
 
 export function resolveReadOnlyExcludedTools(
@@ -378,17 +517,12 @@ export function resolveReadOnlyExcludedTools(
   options: LoadProfileCatalogOptions = {},
 ): readonly string[] {
   const profileId = profileIdInput?.trim() || "default";
-  if (profileId === "default" || !PROFILE_ID_RE.test(profileId)) {
-    return READONLY_EXCLUDED_TOOLS;
-  }
+  if (profileId === "default" || !PROFILE_ID_RE.test(profileId)) return READONLY_EXCLUDED_TOOLS;
   try {
     const catalog = loadProfileCatalog(options);
     const doc = catalog.profiles.get(profileId);
     if (!doc) return READONLY_EXCLUDED_TOOLS;
-    const overlay = doc.readonlyOverlay;
-    const allowVerificationCli =
-      overlay?.allowBash === true || (overlay?.allowBash !== false && isDedicatedQcProfile(doc, catalog));
-    return allowVerificationCli ? READONLY_VERIFIER_EXCLUDED_TOOLS : READONLY_EXCLUDED_TOOLS;
+    return shouldAllowVerificationCli(doc, catalog) ? READONLY_VERIFIER_EXCLUDED_TOOLS : READONLY_EXCLUDED_TOOLS;
   } catch {
     return READONLY_EXCLUDED_TOOLS;
   }
@@ -418,8 +552,7 @@ export function resolveWorkerProfile(
   const mcpProfilesDir = options.mcpProfilesDir ?? defaultMcpProfilesDirectory();
 
   const overlay = readOnly ? doc.readonlyOverlay : null;
-  const allowVerificationCli =
-    readOnly && (overlay?.allowBash === true || (overlay?.allowBash !== false && isDedicatedQcProfile(doc, catalog)));
+  const allowVerificationCli = readOnly && shouldAllowVerificationCli(doc, catalog);
   const excludedTools: readonly string[] = !readOnly
     ? []
     : allowVerificationCli
@@ -438,17 +571,13 @@ export function resolveWorkerProfile(
   const mcpExtensionPaths: string[] = [];
   for (const mcpName of mcpProfiles) {
     const candidate = join(mcpProfilesDir, `${mcpName}.ts`);
-    if (existsSync(candidate)) {
-      mcpExtensionPaths.push(candidate);
-    }
+    if (existsSync(candidate)) mcpExtensionPaths.push(candidate);
   }
 
   const extraExtensions: string[] = [];
   for (const ext of rawExtensions) {
     const resolvedExt = expandHome(ext, homeDir);
-    if (existsSync(resolvedExt)) {
-      extraExtensions.push(resolvedExt);
-    }
+    if (existsSync(resolvedExt)) extraExtensions.push(resolvedExt);
   }
 
   const skillPaths: string[] = [];
@@ -461,28 +590,16 @@ export function resolveWorkerProfile(
     }
   }
 
-  const appendSystemPrompt =
-    rawSystemPrompt && existsSync(expandHome(rawSystemPrompt, homeDir)) ? expandHome(rawSystemPrompt, homeDir) : null;
+  const expandedSystemPrompt = rawSystemPrompt ? expandHome(rawSystemPrompt, homeDir) : null;
+  const appendSystemPrompt = expandedSystemPrompt && existsSync(expandedSystemPrompt) ? expandedSystemPrompt : null;
 
   const piArgs: string[] = [];
-  if (readOnly) {
-    piArgs.push("--exclude-tools", excludedTools.join(","));
-  }
-  if (role === "reviewer") {
-    piArgs.push("--no-session");
-  }
-  if (noDefaultSkills) {
-    piArgs.push("--no-skills");
-  }
-  for (const extPath of [...mcpExtensionPaths, ...extraExtensions]) {
-    piArgs.push("--extension", extPath);
-  }
-  if (appendSystemPrompt) {
-    piArgs.push("--append-system-prompt", appendSystemPrompt);
-  }
-  for (const skillPath of skillPaths) {
-    piArgs.push("--skill", skillPath);
-  }
+  if (readOnly) piArgs.push("--exclude-tools", excludedTools.join(","));
+  if (role === "reviewer") piArgs.push("--no-session");
+  if (noDefaultSkills) piArgs.push("--no-skills");
+  for (const extPath of [...mcpExtensionPaths, ...extraExtensions]) piArgs.push("--extension", extPath);
+  if (appendSystemPrompt) piArgs.push("--append-system-prompt", appendSystemPrompt);
+  for (const skillPath of skillPaths) piArgs.push("--skill", skillPath);
 
   return {
     id: doc.id,
@@ -516,11 +633,9 @@ export function formatProfileCatalogSummary(catalog: ProfileCatalog): string {
     if (doc.readonlyOverlay?.denyAsReviewer) tags.push("no-reviewer");
     const companionQc = resolveCompanionReviewerProfile(doc.id, catalog);
     if (companionQc) tags.push(`qc=${companionQc}`);
-    const qcTarget = resolveQcTargetProfile(doc.id, catalog);
-    if (qcTarget) tags.push(`qc-for=${qcTarget}`);
-    if (doc.resources.length > 0) {
-      tags.push(`locks=${doc.resources.map((r) => r.id).join(",")}`);
-    }
+    const qcTargets = resolveQcTargetProfiles(doc.id, catalog);
+    if (qcTargets.length > 0) tags.push(`qc-for=${qcTargets.join(",")}`);
+    if (doc.resources.length > 0) tags.push(`locks=${doc.resources.map((r) => r.id).join(",")}`);
     const suffix = tags.length > 0 ? ` [${tags.join("; ")}]` : "";
     lines.push(`- ${doc.id}: ${doc.summary}${suffix}`);
   }
@@ -551,44 +666,36 @@ export function formatVerticalCapabilitiesHint(
 
   if (candidates.length === 0) return undefined;
 
-  const headerLines = [
+  const lines: string[] = [
     "Available worker capability profiles (identical to default workers except they load extra domain MCPs/skills; as LEADER, autonomously select the matching profile whenever a subtask requires capabilities not loaded in the current session):",
   ];
   if (activeProfile && activeProfile !== "default") {
-    headerLines.push(
+    lines.push(
       `Current session already runs with profile "${activeProfile}" (excluded below to avoid redundant nesting).`,
     );
   }
 
-  const bodyLines: string[] = [];
+  let usedBytes = Buffer.byteLength(lines.join("\n"), "utf8");
+  const headerCount = lines.length;
+
   for (const doc of candidates.slice(0, MAX_VERTICAL_HINT_PROFILES)) {
     const capabilities: string[] = [];
-    if (doc.mcpProfiles.length > 0) {
-      capabilities.push(`mcp: ${doc.mcpProfiles.join(", ")}`);
-    }
-    if (doc.skills.length > 0) {
-      capabilities.push(`+${doc.skills.length} skill${doc.skills.length === 1 ? "" : "s"}`);
-    }
-    if (doc.extraExtensions.length > 0) {
-      capabilities.push(`+${doc.extraExtensions.length} ext`);
-    }
+    if (doc.mcpProfiles.length > 0) capabilities.push(`mcp: ${doc.mcpProfiles.join(", ")}`);
+    if (doc.skills.length > 0) capabilities.push(`+${doc.skills.length} skill${doc.skills.length === 1 ? "" : "s"}`);
+    if (doc.extraExtensions.length > 0) capabilities.push(`+${doc.extraExtensions.length} ext`);
     const companionQc = resolveCompanionReviewerProfile(doc.id, catalog);
-    if (companionQc) {
-      capabilities.push(`design -> QC: ${companionQc}`);
-    }
-    const qcTarget = resolveQcTargetProfile(doc.id, catalog);
-    if (qcTarget) {
-      capabilities.push(`read-only QC gate for ${qcTarget}`);
-    }
+    if (companionQc) capabilities.push(`design -> QC: ${companionQc}`);
+    const qcTargets = resolveQcTargetProfiles(doc.id, catalog);
+    if (qcTargets.length > 0) capabilities.push(`read-only QC gate for ${qcTargets.join(", ")}`);
     const capSuffix = capabilities.length > 0 ? ` [${capabilities.join("; ")}]` : "";
     const line = `- ${doc.id}${capSuffix}: ${doc.summary}`;
-    const tentative = [...headerLines, ...bodyLines, line].join("\n");
-    if (Buffer.byteLength(tentative, "utf8") > MAX_VERTICAL_HINT_BYTES) break;
-    bodyLines.push(line);
+    const nextBytes = usedBytes + 1 + Buffer.byteLength(line, "utf8");
+    if (nextBytes > MAX_VERTICAL_HINT_BYTES) break;
+    lines.push(line);
+    usedBytes = nextBytes;
   }
-  if (bodyLines.length === 0) return undefined;
+  if (lines.length === headerCount) return undefined;
 
-  const lines = [...headerLines, ...bodyLines];
   const candidateIds = new Set(candidates.map((doc) => doc.id));
   const relevantPairs = listDesignQcPairs(catalog).filter(
     (pair) => candidateIds.has(pair.designProfileId) || candidateIds.has(pair.qcProfileId),
@@ -601,8 +708,10 @@ export function formatVerticalCapabilitiesHint(
         `- Final-draft QC gate (${pair.designProfileId} -> ${pair.qcProfileId}): before accepting or delivering a final "${pair.designProfileId}" deliverable, ALWAYS spawn an independent read-only reviewer with role="reviewer" and profile="${pair.qcProfileId}" (preferring a different model family than the designer) to obtain an immutable pass/fail JSON verdict; if it fails/blocks, route fixes back to role="implementer" with profile="${pair.designProfileId}" and re-verify with profile="${pair.qcProfileId}".`,
       );
     }
-    if (Buffer.byteLength([...lines, ...pairingLines].join("\n"), "utf8") <= MAX_VERTICAL_HINT_BYTES) {
+    const pairingBytes = 1 + Buffer.byteLength(pairingLines.join("\n"), "utf8");
+    if (usedBytes + pairingBytes <= MAX_VERTICAL_HINT_BYTES) {
       lines.push(...pairingLines);
+      usedBytes += pairingBytes;
     }
   }
 
@@ -611,7 +720,8 @@ export function formatVerticalCapabilitiesHint(
     .slice(0, 3);
   if (filteredHints.length > 0) {
     const hintLine = `Detected project hints in cwd: ${filteredHints.map((h) => `${h.profileId} (${h.reasons.join(", ")})`).join("; ")}`;
-    if (Buffer.byteLength([...lines, hintLine].join("\n"), "utf8") <= MAX_VERTICAL_HINT_BYTES) {
+    const hintBytes = 1 + Buffer.byteLength(hintLine, "utf8");
+    if (usedBytes + hintBytes <= MAX_VERTICAL_HINT_BYTES) {
       lines.push(hintLine);
     }
   }
@@ -644,9 +754,7 @@ export function detectProjectProfileHints(
     for (const ext of doc.detect.extensions) {
       if (lowerExts.has(ext.toLowerCase())) reasons.push(`ext:${ext}`);
     }
-    if (reasons.length > 0) {
-      hints.push({ profileId: id, reasons });
-    }
+    if (reasons.length > 0) hints.push({ profileId: id, reasons });
   }
   return hints.sort((a, b) => b.reasons.length - a.reasons.length || a.profileId.localeCompare(b.profileId));
 }
@@ -679,17 +787,12 @@ function expandSkillEntry(entry: string, home: string): string[] {
           isDir = false;
         }
       }
-      if (isDir && existsSync(join(candidate, "SKILL.md"))) {
-        dirs.push(candidate);
-      }
+      if (isDir && existsSync(join(candidate, "SKILL.md"))) dirs.push(candidate);
     }
     dirs.sort((a, b) => basename(a).localeCompare(basename(b)));
     return dirs;
   }
-  if (existsSync(join(expanded, "SKILL.md"))) {
-    return [expanded];
-  }
-  return [];
+  return existsSync(join(expanded, "SKILL.md")) ? [expanded] : [];
 }
 
 function normalizeDetect(value: unknown): ProfileDetectSpec {
@@ -705,18 +808,11 @@ function normalizeReadonlyOverlay(value: unknown): ProfileReadonlyOverlay | null
   if (value === undefined || value === null) return null;
   if (!isRecord(value)) throw new Error("readonlyOverlay must be an object or null");
   const overlay: ProfileReadonlyOverlay = {};
-  if (value.denyAsReviewer !== undefined) {
-    if (typeof value.denyAsReviewer !== "boolean") throw new Error("readonlyOverlay.denyAsReviewer must be a boolean");
-    overlay.denyAsReviewer = value.denyAsReviewer;
-  }
-  if (value.allowBash !== undefined) {
-    if (typeof value.allowBash !== "boolean") throw new Error("readonlyOverlay.allowBash must be a boolean");
-    overlay.allowBash = value.allowBash;
-  }
-  if (value.noDefaultSkills !== undefined) {
-    if (typeof value.noDefaultSkills !== "boolean")
-      throw new Error("readonlyOverlay.noDefaultSkills must be a boolean");
-    overlay.noDefaultSkills = value.noDefaultSkills;
+  for (const boolKey of ["denyAsReviewer", "allowBash", "noDefaultSkills"] as const) {
+    if (value[boolKey] !== undefined) {
+      if (typeof value[boolKey] !== "boolean") throw new Error(`readonlyOverlay.${boolKey} must be a boolean`);
+      overlay[boolKey] = value[boolKey];
+    }
   }
   if (value.mcpProfiles !== undefined) {
     overlay.mcpProfiles = normalizeStringArray(value.mcpProfiles, "readonlyOverlay.mcpProfiles", MCP_NAME_RE);
@@ -731,8 +827,9 @@ function normalizeReadonlyOverlay(value: unknown): ProfileReadonlyOverlay | null
     if (value.appendSystemPrompt !== null && typeof value.appendSystemPrompt !== "string") {
       throw new Error("readonlyOverlay.appendSystemPrompt must be a string or null");
     }
-    if (typeof value.appendSystemPrompt === "string")
+    if (typeof value.appendSystemPrompt === "string") {
       assertNoNul(value.appendSystemPrompt, "readonlyOverlay.appendSystemPrompt");
+    }
     overlay.appendSystemPrompt = value.appendSystemPrompt;
   }
   return overlay;
@@ -753,17 +850,18 @@ function normalizeResources(value: unknown): ProfileResourceSpec[] {
     let probe: ProfileResourceProbe | undefined;
     if (item.probe !== undefined) {
       if (!isRecord(item.probe)) throw new Error(`resource "${item.id}" probe must be an object`);
-      const timeoutMs =
-        item.probe.timeoutMs === undefined
-          ? undefined
-          : typeof item.probe.timeoutMs === "number" &&
-              Number.isInteger(item.probe.timeoutMs) &&
-              item.probe.timeoutMs >= 100 &&
-              item.probe.timeoutMs <= 3000
-            ? item.probe.timeoutMs
-            : (() => {
-                throw new Error(`resource "${item.id}" probe.timeoutMs must be an integer between 100 and 3000`);
-              })();
+      let timeoutMs: number | undefined;
+      if (item.probe.timeoutMs !== undefined) {
+        if (
+          typeof item.probe.timeoutMs !== "number" ||
+          !Number.isInteger(item.probe.timeoutMs) ||
+          item.probe.timeoutMs < 100 ||
+          item.probe.timeoutMs > 3000
+        ) {
+          throw new Error(`resource "${item.id}" probe.timeoutMs must be an integer between 100 and 3000`);
+        }
+        timeoutMs = item.probe.timeoutMs;
+      }
       if (item.probe.kind === "tcp") {
         if (typeof item.probe.host !== "string" || item.probe.host.trim().length === 0) {
           throw new Error(`resource "${item.id}" tcp probe requires host`);
@@ -804,9 +902,7 @@ function normalizeStringArray(value: unknown, label: string, pattern?: RegExp): 
       throw new Error(`${label} entries must be non-empty strings`);
     }
     assertNoNul(item, label);
-    if (pattern && !pattern.test(item)) {
-      throw new Error(`${label} entry "${item}" has invalid format`);
-    }
+    if (pattern && !pattern.test(item)) throw new Error(`${label} entry "${item}" has invalid format`);
     out.push(item);
   }
   return out;
@@ -814,12 +910,4 @@ function normalizeStringArray(value: unknown, label: string, pattern?: RegExp): 
 
 function assertNoNul(value: string, label: string): void {
   if (value.includes("\0")) throw new Error(`Invalid NUL byte in ${label}`);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function formatError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

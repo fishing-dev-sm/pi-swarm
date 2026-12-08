@@ -1025,7 +1025,7 @@ test("a successor that never reaches withSession releases the predecessor tools"
   runtime.reset();
 });
 
-test("an unknown apply token clears staged ownership and fails the same retryable lineage", async (t) => {
+test("an unknown apply token is rejected without disturbing staged ownership or failing the replacing lineage", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "pi-swarm-leader-unknown-staged-"));
   t.onTestFinished(() => rm(directory, { recursive: true, force: true }));
   const mock = createMockPi();
@@ -1034,22 +1034,25 @@ test("an unknown apply token clears staged ownership and fails the same retryabl
     leaderSnapshot: () => ({ isLead: true, pendingKickoffIds: [], acceptsRequests: false }),
     ...recordingRestoreHost(),
   });
+  const sessionFile = join(directory, "leader.jsonl");
   const context = createMockContext({
     cwd: directory,
     sessionManager: {
       getSessionId: () => "unknown-staged-leader",
-      getSessionFile: () => join(directory, "leader.jsonl"),
+      getSessionFile: () => sessionFile,
       getSessionName: () => "Leader",
       getEntries: () => [],
       getBranch: () => [],
     },
   });
   const first = await runtime.publish(handoff, context.ctx);
+  const stagedToken = (runtime as unknown as { staged: { entry: { token: string } } }).staged.entry.token;
   await assert.rejects(runtime.handoffCommand("--apply not-the-staged-token", context.ctx), /unknown|expired/iu);
-  assert.equal((await readLeaderLineage(directory, first.lineageId)).state, "failed");
-  const retry = await runtime.publish(handoff, context.ctx);
-  assert.equal(retry.lineageId, first.lineageId);
-  assert.equal(retry.generation, first.generation);
+  assert.equal(runtime.isHandoffInProgress(), true);
+  assert.equal((await readLeaderLineage(directory, first.lineageId)).state, "replacing");
+  assert.equal(leaderHandoffBridge.peek(stagedToken, sessionFile)?.token, stagedToken);
+  leaderHandoffBridge.take(stagedToken, sessionFile);
+  runtime.reset();
 });
 
 test("withSession model and kickoff failures notify without rejecting or awaiting the successor run", async (t) => {

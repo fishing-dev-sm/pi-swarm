@@ -2,11 +2,16 @@ import type { Dirent } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
+  asRecord,
+  assertExpectedLineage,
+  assertHandoffArtifactPaths,
+  assertLineageHandoffPath,
   atomicJson,
   atomicText,
+  buildLineagePaths,
   ensureStorageRoot,
   hasRequiredHandoffSections,
-  isWithin,
+  record,
   renderHandoffDocument,
   SAFE_LINEAGE_ID,
   SECRET_PATTERNS,
@@ -15,6 +20,7 @@ import {
   type WorkerHandoffContent,
   withLineageLock,
 } from "./context-recycling.js";
+import { errorMessage, isMissingError } from "./internal-utils.js";
 
 export const LEADER_LINEAGES_DIRECTORY = join(WORKER_RECYCLING_DIRECTORY, "leader-lineages");
 export const MAX_LEADER_REPLACEMENTS = 100;
@@ -272,32 +278,14 @@ export function resolveLeaderBudgetOverride(options: {
   const currentEffectiveGenerations = Math.max(currentGeneration, currentMaxReplacements + 1);
   let targetReplacements: number;
   if (input.addGenerations !== undefined) {
-    if (
-      typeof input.addGenerations !== "number" ||
-      !Number.isInteger(input.addGenerations) ||
-      input.addGenerations < 1
-    ) {
-      throw new Error("Leader budget override addGenerations must be a positive integer.");
-    }
-    targetReplacements = currentEffectiveGenerations - 1 + input.addGenerations;
+    targetReplacements =
+      currentEffectiveGenerations -
+      1 +
+      requireOverrideInt(input.addGenerations, 1, "addGenerations", "a positive integer");
   } else if (input.maxGenerations !== undefined) {
-    if (
-      typeof input.maxGenerations !== "number" ||
-      !Number.isInteger(input.maxGenerations) ||
-      input.maxGenerations < 2
-    ) {
-      throw new Error("Leader budget override maxGenerations must be an integer >= 2.");
-    }
-    targetReplacements = input.maxGenerations - 1;
+    targetReplacements = requireOverrideInt(input.maxGenerations, 2, "maxGenerations", "an integer >= 2") - 1;
   } else {
-    if (
-      typeof input.maxReplacements !== "number" ||
-      !Number.isInteger(input.maxReplacements) ||
-      input.maxReplacements < 1
-    ) {
-      throw new Error("Leader budget override maxReplacements must be a positive integer.");
-    }
-    targetReplacements = input.maxReplacements;
+    targetReplacements = requireOverrideInt(input.maxReplacements, 1, "maxReplacements", "a positive integer");
   }
 
   const minRequired = Math.max(currentMaxReplacements, currentReplacementCount) + 1;
@@ -391,18 +379,12 @@ export function shouldAnalyzeLeaderBranch(
     const value = asRecord(entry);
     if (!value) continue;
     if (value.type === "compaction") return true;
-    if (value.type !== "message") continue;
-    const message = asRecord(value.message);
-    if (
-      message?.role === "assistant" &&
-      (message.stopReason === "stop" || message.stopReason === "length" || message.stopReason === "toolUse")
-    ) {
-      completedTurns += 1;
-    }
+    if (isCompletedAssistantEntry(value)) completedTurns += 1;
   }
   return (
     (completedTurns >= LEADER_TURN_SIGNAL_COUNT && tokens >= LEADER_TURN_SIGNAL_TOKENS) ||
-    tokens >= LEADER_OLD_TOOL_OUTPUT_TOKENS
+    tokens >= LEADER_OLD_TOOL_OUTPUT_TOKENS ||
+    completedTurns > LEADER_RECENT_TURNS_TO_EXCLUDE
   );
 }
 
@@ -426,14 +408,7 @@ export function analyzeSessionBranch(
       compactionCount += 1;
       lastCompactionIndex = index;
     }
-    if (value.type !== "message") continue;
-    const message = asRecord(value.message);
-    if (
-      message?.role === "assistant" &&
-      (message.stopReason === "stop" || message.stopReason === "length" || message.stopReason === "toolUse")
-    ) {
-      completedResponseIndices.push(index);
-    }
+    if (isCompletedAssistantEntry(value)) completedResponseIndices.push(index);
   }
 
   const completedTurns = completedResponseIndices.length;
@@ -549,7 +524,7 @@ export function evaluateLeaderRecyclingGate(
   );
   if (reason.length === 0) reason.push("below_handoff_thresholds");
   return {
-    armed: signals.length > 0 && !hardSilence,
+    armed: (signals.length > 0 || highWater) && !hardSilence,
     reason,
     priority: highWater ? "high" : "normal",
   };
@@ -585,20 +560,7 @@ export function buildLeaderHandoffAdvisory(evidence: {
 }
 
 export function leaderLineagePaths(projectRoot: string, lineageId: string, generation: number): LeaderLineagePaths {
-  if (!SAFE_LINEAGE_ID.test(lineageId)) throw new Error("Pi Agent Swarm leader lineage id is invalid");
-  if (!Number.isInteger(generation) || generation < 1) {
-    throw new Error("Pi Agent Swarm leader lineage generation is invalid");
-  }
-  const root = resolve(projectRoot);
-  const storageRoot = resolve(root, WORKER_RECYCLING_DIRECTORY);
-  if (!isWithin(root, storageRoot)) throw new Error("Pi Agent Swarm leader lineage storage escapes the project root");
-  const lineageDirectory = join(storageRoot, "leader-lineages", lineageId);
-  return {
-    root: storageRoot,
-    lineageDirectory,
-    lineagePath: join(lineageDirectory, "lineage.json"),
-    handoffPath: join(lineageDirectory, "generations", `${String(generation).padStart(4, "0")}-handoff.md`),
-  };
+  return buildLineagePaths(projectRoot, "leader-lineages", lineageId, generation, "leader lineage");
 }
 
 export function canTransitionLeaderLineageState(from: LeaderLineageState, to: LeaderLineageState): boolean {
@@ -656,7 +618,7 @@ export async function findLeaderLineage(
   try {
     entries = await readdir(directory, { withFileTypes: true });
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    if (isMissingError(error)) return undefined;
     throw error;
   }
   const matches: LeaderLineage[] = [];
@@ -666,9 +628,7 @@ export async function findLeaderLineage(
     try {
       lineage = await readLeaderLineage(projectRoot, entry.name);
     } catch (error) {
-      onWarning?.(
-        `Ignored damaged leader lineage ${entry.name}: ${error instanceof Error ? error.message : String(error)}`,
-      );
+      onWarning?.(`Ignored damaged leader lineage ${entry.name}: ${errorMessage(error)}`);
       continue;
     }
     if (
@@ -699,7 +659,7 @@ export async function updateLeaderLineage(
   patch: Record<string, unknown>,
   expected: { generation?: number; state?: LeaderLineageState } = {},
 ): Promise<LeaderLineage> {
-  for (const key of ["state", "currentGeneration", "replacementCount"]) {
+  for (const key of ["state", "currentGeneration", "replacementCount", "policy", "budgetOverrides"]) {
     if (key in patch) throw new Error(`Pi Agent Swarm leader metadata update must not change ${key}`);
   }
   const paths = leaderLineagePaths(projectRoot, lineageId, 1);
@@ -708,7 +668,7 @@ export async function updateLeaderLineage(
     lineageId,
     async () => {
       const existing = await readLeaderLineage(projectRoot, lineageId);
-      assertExpectedLeaderLineage(existing, expected);
+      assertExpectedLineage(existing, expected, "leader lineage");
       const updated = validateLeaderLineage(
         {
           ...existing,
@@ -745,7 +705,7 @@ export async function overrideLeaderLineageBudget(options: {
     options.lineageId,
     async () => {
       const existing = await readLeaderLineage(options.projectRoot, options.lineageId);
-      assertExpectedLeaderLineage(existing, { generation: options.expectedGeneration });
+      assertExpectedLineage(existing, { generation: options.expectedGeneration }, "leader lineage");
       const currentEffective = mergeLeaderMaxReplacements(
         options.configuredMaxReplacements,
         existing.policy.maxReplacements,
@@ -804,17 +764,23 @@ export async function transitionLeaderLineage(
     lineageId,
     async () => {
       const existing = await readLeaderLineage(projectRoot, lineageId);
-      assertExpectedLeaderLineage(existing, { generation: options.expectedGeneration });
+      assertExpectedLineage(existing, { generation: options.expectedGeneration }, "leader lineage");
       if (!canTransitionLeaderLineageState(existing.state, nextState)) {
         throw new Error(`Pi Agent Swarm leader lineage transition ${existing.state} -> ${nextState} is invalid`);
       }
       if (nextState === "handoff_ready") {
         throw new Error("Pi Agent Swarm leader handoff_ready must be published with its handoff artifact");
       }
+      const patchedPolicy = options.patch && "policy" in options.patch ? options.patch.policy : undefined;
       const effectivePolicy =
-        options.patch && "policy" in options.patch
-          ? normalizeLeaderRecyclingPolicy(options.patch.policy)
-          : existing.policy;
+        patchedPolicy !== undefined ? normalizeLeaderRecyclingPolicy(patchedPolicy) : existing.policy;
+      if (
+        patchedPolicy !== undefined &&
+        mergeLeaderMaxReplacements(existing.policy.maxReplacements, effectivePolicy.maxReplacements) !==
+          effectivePolicy.maxReplacements
+      ) {
+        throw new Error("Pi Agent Swarm leader lineage policy must not shrink maxReplacements");
+      }
       if (
         nextState === "replacing" &&
         isReplacementBudgetExhausted(existing.replacementCount, effectivePolicy.maxReplacements)
@@ -848,12 +814,7 @@ export async function transitionLeaderLineage(
 
 export function validateLeaderHandoffContent(content: LeaderHandoffContent, projectRoot: string): void {
   validateHandoff(content, "leader");
-  const root = resolve(projectRoot);
-  for (const artifact of content.artifacts) {
-    if (!isWithin(root, resolve(root, artifact))) {
-      throw new Error("Pi Agent Swarm leader handoff artifact is outside the project root");
-    }
-  }
+  assertHandoffArtifactPaths(content.artifacts, projectRoot, "leader handoff");
 }
 
 export async function publishLeaderHandoff(options: {
@@ -976,17 +937,11 @@ function validateLeaderLineage(value: unknown, projectRoot: string, lineageId: s
     }
   }
   if (lineage.currentHandoffPath !== undefined) {
-    if (typeof lineage.currentHandoffPath !== "string") {
-      throw new Error("Pi Agent Swarm leader lineage handoff path is invalid");
-    }
-    const handoffPath = resolve(lineage.currentHandoffPath);
-    const generations = join(leaderLineagePaths(projectRoot, lineageId, 1).lineageDirectory, "generations");
-    if (
-      !isWithin(generations, handoffPath) ||
-      !/^\d{4}-handoff\.md$/u.test(handoffPath.slice(generations.length + 1))
-    ) {
-      throw new Error("Pi Agent Swarm leader lineage handoff path is invalid");
-    }
+    assertLineageHandoffPath(
+      leaderLineagePaths(projectRoot, lineageId, 1).lineageDirectory,
+      lineage.currentHandoffPath,
+      "leader lineage",
+    );
   }
   for (const key of ["successorSessionId", "nextAction"] as const) {
     if (lineage[key] !== undefined && typeof lineage[key] !== "string") {
@@ -997,25 +952,29 @@ function validateLeaderLineage(value: unknown, projectRoot: string, lineageId: s
   return { ...lineage, policy } as unknown as LeaderLineage;
 }
 
-function assertExpectedLeaderLineage(
-  lineage: LeaderLineage,
-  expected: { generation?: number; state?: LeaderLineageState },
-): void {
-  if (expected.generation !== undefined && lineage.currentGeneration !== expected.generation) {
-    throw new Error("Pi Agent Swarm leader lineage generation was superseded");
-  }
-  if (expected.state !== undefined && lineage.state !== expected.state) {
-    throw new Error("Pi Agent Swarm leader lineage state changed before its update");
-  }
-}
-
 async function readLeaderLineageOptional(projectRoot: string, lineageId: string): Promise<LeaderLineage | undefined> {
   try {
     return await readLeaderLineage(projectRoot, lineageId);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    if (isMissingError(error)) return undefined;
     throw error;
   }
+}
+
+function isCompletedAssistantEntry(value: Record<string, unknown>): boolean {
+  if (value.type !== "message") return false;
+  const message = asRecord(value.message);
+  return (
+    message?.role === "assistant" &&
+    (message.stopReason === "stop" || message.stopReason === "length" || message.stopReason === "toolUse")
+  );
+}
+
+function requireOverrideInt(value: unknown, min: number, field: string, desc: string): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < min) {
+    throw new Error(`Leader budget override ${field} must be ${desc}.`);
+  }
+  return value;
 }
 
 function tokenRange(tokens: number | null): string {
@@ -1034,20 +993,10 @@ function finitePositive(value: number | null | undefined): value is number {
   return typeof value === "number" && Number.isFinite(value) && value > 0;
 }
 
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
-}
-
 function assertNoSecrets(text: string, label: string): void {
   for (const pattern of SECRET_PATTERNS) {
     if (pattern.test(text)) {
       throw new Error(`Pi Agent Swarm leader budget override ${label} must not contain secret material`);
     }
   }
-}
-
-function record(value: unknown, label: string): Record<string, unknown> {
-  const result = asRecord(value);
-  if (!result) throw new Error(`Pi Agent Swarm ${label} must be an object`);
-  return result;
 }

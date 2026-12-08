@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { I3WorkspacePinner } from "./i3-workspace.js";
+import { throwIfAborted } from "./internal-utils.js";
 import type { TerminalSplitDirection } from "./terminal.js";
 
 /**
@@ -140,11 +141,4 @@ function isOnPath(binary: string): boolean {
     if (dir && existsSync(join(dir, binary))) return true;
   }
   return false;
-}
-
-function throwIfAborted(signal: AbortSignal | undefined, message: string): void {
-  if (!signal?.aborted) return;
-  const error = new Error(message);
-  error.name = "AbortError";
-  throw error;
 }

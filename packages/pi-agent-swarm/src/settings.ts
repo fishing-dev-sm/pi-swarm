@@ -12,6 +12,7 @@ import {
   type SwarmBudgetSettings,
 } from "./budget.js";
 import type { SwarmColorPaletteName } from "./color.js";
+import { errorMessage, isMissingError, isRecord } from "./internal-utils.js";
 import { DEFAULT_LEDGER_SETTINGS, type SwarmLedgerSettings } from "./ledger.js";
 import { DEFAULT_MISSION_COUNTDOWN_SETTINGS, type MissionCountdownSettings } from "./mission.js";
 import type { SwarmIsolationMode } from "./worktree.js";
@@ -119,21 +120,8 @@ export interface SwarmSettingsState extends NormalizedSwarmSettings {
 }
 
 export type SwarmSettingsLoadResult =
-  | (NormalizedSwarmSettings & {
-      kind: "missing";
-      path: string;
-      document: Record<string, unknown>;
-    })
-  | (NormalizedSwarmSettings & {
-      kind: "loaded";
-      path: string;
-      document: Record<string, unknown>;
-    })
-  | (NormalizedSwarmSettings & {
-      kind: "invalid";
-      path: string;
-      issue: SwarmSettingsIssue;
-    });
+  | (NormalizedSwarmSettings & { kind: "missing" | "loaded"; path: string; document: Record<string, unknown> })
+  | (NormalizedSwarmSettings & { kind: "invalid"; path: string; issue: SwarmSettingsIssue });
 
 export interface SwarmSettingsOperations {
   writeFile: typeof writeFile;
@@ -175,330 +163,299 @@ const SETTING_FIELDS = [
   "workerPiArgs",
 ] as const satisfies readonly SwarmSettingsField[];
 const SETTING_FIELD_SET = new Set<string>(SETTING_FIELDS);
-const RESERVED_WORKER_PI_FLAGS = new Set([
-  "--",
-  "--name",
-  "-n",
-  "--mode",
-  "--print",
-  "-p",
-  "--no-session",
-  "--session",
-  "--session-id",
-  "--continue",
-  "-c",
-  "--resume",
-  "-r",
-  "--fork",
-  "--help",
-  "-h",
-  "--version",
-  "-v",
-]);
+const RESERVED_WORKER_PI_FLAGS = new Set(
+  "-- --name -n --mode --print -p --no-session --session --session-id --continue -c --resume -r --fork --help -h --version -v".split(
+    " ",
+  ),
+);
+const PROFILE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
 const MAX_WORKER_PI_ARGS = 32;
 const MAX_WORKER_PI_ARG_LENGTH = 256;
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+const BUDGET_INT_FIELDS = ["maxIterations", "maxDurationMs", "maxTokens", "maxRepeatedFailures"] as const;
+const BOOLEAN_FIELDS = [
+  "autoName",
+  "confirmSessionLaunch",
+  "pinToLeadWorkspace",
+  "exposeLeadMcp",
+  "resourceLeases",
+] as const;
+const ENUM_VALIDATORS = {
+  colorPalette: ["muted", "bright"],
+  leaderActivation: ["auto", "confirm", "manual"],
+  isolation: ["none", "worktree"],
+  reviewPolicy: ["off", "suggest", "required"],
+} as const;
 
 export function swarmSettingsFilePath(): string {
   return join(getAgentDir(), SWARM_SETTINGS_FILE);
 }
 
-function normalizeLeaderRecycling(value: unknown): { settings: LeaderRecyclingSettings; warnings: string[] } {
-  if (value === undefined) return { settings: { ...DEFAULT_LEADER_RECYCLING_SETTINGS }, warnings: [] };
-  if (!isRecord(value)) {
-    return {
-      settings: { ...DEFAULT_LEADER_RECYCLING_SETTINGS },
-      warnings: ["leaderRecycling must be an object; using all leader recycling defaults."],
-    };
-  }
-  const warnings: string[] = [];
-  const read = <T>(
-    field: keyof LeaderRecyclingSettings,
-    valid: (candidate: unknown) => candidate is T,
-    expectation: string,
-  ): T => {
-    const candidate = value[field];
-    if (candidate === undefined) return DEFAULT_LEADER_RECYCLING_SETTINGS[field] as T;
-    if (valid(candidate)) return candidate;
-    warnings.push(
-      `leaderRecycling.${field} ${expectation}; using ${String(DEFAULT_LEADER_RECYCLING_SETTINGS[field])}.`,
-    );
-    return DEFAULT_LEADER_RECYCLING_SETTINGS[field] as T;
-  };
-  const integer =
-    (minimum: number, maximum: number) =>
-    (candidate: unknown): candidate is number =>
-      typeof candidate === "number" && Number.isInteger(candidate) && candidate >= minimum && candidate <= maximum;
-  let highWaterTokens: number | undefined;
-  if (value.highWaterTokens !== undefined) {
-    if (integer(1, 10_000_000)(value.highWaterTokens)) {
-      highWaterTokens = value.highWaterTokens;
-    } else {
-      warnings.push("leaderRecycling.highWaterTokens must be an integer from 1 to 10000000; ignoring invalid value.");
-    }
-  }
-  return {
-    settings: {
-      enabled: read(
-        "enabled",
-        (candidate): candidate is boolean => typeof candidate === "boolean",
-        "must be a boolean",
-      ),
-      mode: read(
-        "mode",
-        (candidate): candidate is "ask" | "auto" => candidate === "ask" || candidate === "auto",
-        'must be "ask" or "auto"',
-      ),
-      softContextPercent: read("softContextPercent", integer(1, 100), "must be an integer from 1 to 100"),
-      softContextTokens: read("softContextTokens", integer(1, 10_000_000), "must be an integer from 1 to 10000000"),
-      highWaterPercent: read("highWaterPercent", integer(1, 100), "must be an integer from 1 to 100"),
-      ...(highWaterTokens !== undefined ? { highWaterTokens } : {}),
-      maxReplacements: read(
-        "maxReplacements",
-        (candidate): candidate is number | null => candidate === null || integer(0, 10)(candidate),
-        "must be an integer from 0 to 10 or null",
-      ),
-    },
-    warnings,
-  };
+function isIntInRange(candidate: unknown, min: number, max: number): candidate is number {
+  return typeof candidate === "number" && Number.isInteger(candidate) && candidate >= min && candidate <= max;
 }
 
-function normalizeCacheWarmingSettings(value: unknown): { settings: CacheWarmingSettings; warnings: string[] } {
-  if (value === undefined) return { settings: { ...DEFAULT_CACHE_WARMING_SETTINGS }, warnings: [] };
-  if (!isRecord(value)) {
-    return {
-      settings: { ...DEFAULT_CACHE_WARMING_SETTINGS },
-      warnings: ["cacheWarming must be an object; using all cacheWarming defaults."],
-    };
-  }
-  const warnings: string[] = [];
-  let enabled = DEFAULT_CACHE_WARMING_SETTINGS.enabled;
-  if (value.enabled !== undefined) {
-    if (typeof value.enabled === "boolean") enabled = value.enabled;
-    else warnings.push(`cacheWarming.enabled must be a boolean; using ${String(enabled)}.`);
-  }
-  let maxWaitDurationMs = DEFAULT_CACHE_WARMING_SETTINGS.maxWaitDurationMs;
-  if (value.maxWaitDurationMs !== undefined) {
-    if (
-      typeof value.maxWaitDurationMs === "number" &&
-      Number.isInteger(value.maxWaitDurationMs) &&
-      value.maxWaitDurationMs >= 60_000 &&
-      value.maxWaitDurationMs <= 3_600_000
-    ) {
-      maxWaitDurationMs = value.maxWaitDurationMs;
-    } else {
-      warnings.push(
-        `cacheWarming.maxWaitDurationMs must be an integer from 60000 to 3600000; using ${String(maxWaitDurationMs)}.`,
-      );
-    }
-  }
-  let maxRefreshesPerWait = DEFAULT_CACHE_WARMING_SETTINGS.maxRefreshesPerWait;
-  if (value.maxRefreshesPerWait !== undefined) {
-    if (
-      typeof value.maxRefreshesPerWait === "number" &&
-      Number.isInteger(value.maxRefreshesPerWait) &&
-      value.maxRefreshesPerWait >= 1 &&
-      value.maxRefreshesPerWait <= 30
-    ) {
-      maxRefreshesPerWait = value.maxRefreshesPerWait;
-    } else {
-      warnings.push(
-        `cacheWarming.maxRefreshesPerWait must be an integer from 1 to 30; using ${String(maxRefreshesPerWait)}.`,
-      );
-    }
-  }
-  return { settings: { enabled, maxWaitDurationMs, maxRefreshesPerWait }, warnings };
+function readBool(src: Record<string, unknown>, field: string, prefix: string, fallback: boolean, warnings: string[]) {
+  const v = src[field];
+  if (v === undefined) return fallback;
+  if (typeof v === "boolean") return v;
+  warnings.push(`${prefix}.${field} must be a boolean; using ${String(fallback)}.`);
+  return fallback;
 }
 
-function normalizeMissionCountdownSettings(value: unknown): {
-  settings: MissionCountdownSettings;
-  warnings: string[];
-} {
-  if (value === undefined) return { settings: { ...DEFAULT_MISSION_COUNTDOWN_SETTINGS }, warnings: [] };
-  if (!isRecord(value)) {
-    return {
-      settings: { ...DEFAULT_MISSION_COUNTDOWN_SETTINGS },
-      warnings: ["missionCountdown must be an object; using all missionCountdown defaults."],
-    };
-  }
-  const warnings: string[] = [];
-  let enabled = DEFAULT_MISSION_COUNTDOWN_SETTINGS.enabled;
-  if (value.enabled !== undefined) {
-    if (typeof value.enabled === "boolean") enabled = value.enabled;
-    else warnings.push(`missionCountdown.enabled must be a boolean; using ${String(enabled)}.`);
-  }
-  let requireBeforeSpawn = DEFAULT_MISSION_COUNTDOWN_SETTINGS.requireBeforeSpawn;
-  if (value.requireBeforeSpawn !== undefined) {
-    if (typeof value.requireBeforeSpawn === "boolean") requireBeforeSpawn = value.requireBeforeSpawn;
-    else {
-      warnings.push(`missionCountdown.requireBeforeSpawn must be a boolean; using ${String(requireBeforeSpawn)}.`);
-    }
-  }
-  let minMinutes = DEFAULT_MISSION_COUNTDOWN_SETTINGS.minMinutes;
-  if (value.minMinutes !== undefined) {
-    if (
-      typeof value.minMinutes === "number" &&
-      Number.isFinite(value.minMinutes) &&
-      value.minMinutes > 0 &&
-      value.minMinutes <= 60
-    ) {
-      minMinutes = value.minMinutes;
-    } else {
-      warnings.push(`missionCountdown.minMinutes must be a positive number <= 60; using ${String(minMinutes)}.`);
-    }
-  }
-  let maxMinutes = DEFAULT_MISSION_COUNTDOWN_SETTINGS.maxMinutes;
-  if (value.maxMinutes !== undefined) {
-    if (
-      typeof value.maxMinutes === "number" &&
-      Number.isFinite(value.maxMinutes) &&
-      value.maxMinutes >= minMinutes &&
-      value.maxMinutes <= 480
-    ) {
-      maxMinutes = value.maxMinutes;
-    } else {
-      warnings.push(
-        `missionCountdown.maxMinutes must be a number from ${String(minMinutes)} to 480; using ${String(maxMinutes)}.`,
-      );
-    }
-  }
-  if (maxMinutes < minMinutes) maxMinutes = minMinutes;
-  let wrapUpGraceMs = DEFAULT_MISSION_COUNTDOWN_SETTINGS.wrapUpGraceMs;
-  if (value.wrapUpGraceMs !== undefined) {
-    if (
-      typeof value.wrapUpGraceMs === "number" &&
-      Number.isInteger(value.wrapUpGraceMs) &&
-      value.wrapUpGraceMs >= 100 &&
-      value.wrapUpGraceMs <= 3_600_000
-    ) {
-      wrapUpGraceMs = value.wrapUpGraceMs;
-    } else {
-      warnings.push(
-        `missionCountdown.wrapUpGraceMs must be an integer from 100 to 3600000; using ${String(wrapUpGraceMs)}.`,
-      );
-    }
-  }
-  return {
-    settings: { enabled, requireBeforeSpawn, minMinutes, maxMinutes, wrapUpGraceMs },
-    warnings,
-  };
-}
-
-function normalizeLedgerSettings(value: unknown): { settings: SwarmLedgerSettings; warnings: string[] } {
-  if (value === undefined) return { settings: { ...DEFAULT_LEDGER_SETTINGS }, warnings: [] };
-  if (!isRecord(value)) {
-    return {
-      settings: { ...DEFAULT_LEDGER_SETTINGS },
-      warnings: ["ledger must be an object; using all ledger defaults."],
-    };
-  }
-  const warnings: string[] = [];
-  let enabled = DEFAULT_LEDGER_SETTINGS.enabled;
-  if (value.enabled !== undefined) {
-    if (typeof value.enabled === "boolean") {
-      enabled = value.enabled;
-    } else {
-      warnings.push(`ledger.enabled must be a boolean; using ${String(DEFAULT_LEDGER_SETTINGS.enabled)}.`);
-    }
-  }
-  let retentionDays = DEFAULT_LEDGER_SETTINGS.retentionDays;
-  if (value.retentionDays !== undefined) {
-    if (
-      typeof value.retentionDays === "number" &&
-      Number.isInteger(value.retentionDays) &&
-      value.retentionDays >= 1 &&
-      value.retentionDays <= 3650
-    ) {
-      retentionDays = value.retentionDays;
-    } else {
-      warnings.push(
-        `ledger.retentionDays must be an integer from 1 to 3650; using ${String(DEFAULT_LEDGER_SETTINGS.retentionDays)}.`,
-      );
-    }
-  }
-  return { settings: { enabled, retentionDays }, warnings };
-}
-
-function normalizeBudgetTier(
-  value: unknown,
-  fallback: Readonly<BudgetTierLimits>,
+function readInt(
+  src: Record<string, unknown>,
+  field: string,
   prefix: string,
-): { limits: BudgetTierLimits; warnings: string[] } {
-  if (value === undefined) return { limits: { ...fallback }, warnings: [] };
+  fallback: number,
+  min: number,
+  max: number,
+  warnings: string[],
+): number {
+  const v = src[field];
+  if (v === undefined) return fallback;
+  if (isIntInRange(v, min, max)) return v;
+  const msg =
+    max === Number.MAX_SAFE_INTEGER ? "must be a positive integer" : `must be an integer from ${min} to ${max}`;
+  warnings.push(`${prefix}.${field} ${msg}; using ${String(fallback)}.`);
+  return fallback;
+}
+
+function normalizeSection<T>(
+  value: unknown,
+  label: string,
+  cloneDefault: () => T,
+  parse: (record: Record<string, unknown>, warnings: string[]) => T,
+  fallbackDesc = label,
+): { settings: T; warnings: string[] } {
+  if (value === undefined) return { settings: cloneDefault(), warnings: [] };
   if (!isRecord(value)) {
-    return { limits: { ...fallback }, warnings: [`${prefix} must be an object; using defaults.`] };
+    return { settings: cloneDefault(), warnings: [`${label} must be an object; using all ${fallbackDesc} defaults.`] };
   }
   const warnings: string[] = [];
-  const positiveInt = (field: "maxIterations" | "maxDurationMs" | "maxTokens" | "maxRepeatedFailures") => {
-    const candidate = value[field];
-    if (candidate === undefined) return fallback[field];
-    if (typeof candidate === "number" && Number.isInteger(candidate) && candidate >= 1) return candidate;
-    warnings.push(`${prefix}.${field} must be a positive integer; using ${String(fallback[field])}.`);
-    return fallback[field];
-  };
-  const maxCostCandidate = value.maxCostUsd;
-  let maxCostUsd = fallback.maxCostUsd;
-  if (maxCostCandidate !== undefined) {
-    if (typeof maxCostCandidate === "number" && Number.isFinite(maxCostCandidate) && maxCostCandidate > 0) {
-      maxCostUsd = maxCostCandidate;
+  return { settings: parse(value, warnings), warnings };
+}
+
+function normalizeLeaderRecycling(value: unknown) {
+  const d = DEFAULT_LEADER_RECYCLING_SETTINGS;
+  return normalizeSection(
+    value,
+    "leaderRecycling",
+    () => ({ ...d }),
+    (rec, warnings) => {
+      const enabled = readBool(rec, "enabled", "leaderRecycling", d.enabled, warnings);
+      let mode: "ask" | "auto" = d.mode;
+      if (rec.mode !== undefined) {
+        if (rec.mode === "ask" || rec.mode === "auto") mode = rec.mode;
+        else warnings.push(`leaderRecycling.mode must be "ask" or "auto"; using ${mode}.`);
+      }
+      let softContextPercent = readInt(
+        rec,
+        "softContextPercent",
+        "leaderRecycling",
+        d.softContextPercent,
+        1,
+        100,
+        warnings,
+      );
+      let softContextTokens = readInt(
+        rec,
+        "softContextTokens",
+        "leaderRecycling",
+        d.softContextTokens,
+        1,
+        10_000_000,
+        warnings,
+      );
+      const highWaterPercent = readInt(
+        rec,
+        "highWaterPercent",
+        "leaderRecycling",
+        d.highWaterPercent,
+        1,
+        100,
+        warnings,
+      );
+      let highWaterTokens: number | undefined;
+      if (rec.highWaterTokens !== undefined) {
+        if (isIntInRange(rec.highWaterTokens, 1, 10_000_000)) highWaterTokens = rec.highWaterTokens;
+        else
+          warnings.push(
+            "leaderRecycling.highWaterTokens must be an integer from 1 to 10000000; ignoring invalid value.",
+          );
+      }
+      let maxReplacements: number | null = d.maxReplacements;
+      if (rec.maxReplacements !== undefined) {
+        if (rec.maxReplacements === null || isIntInRange(rec.maxReplacements, 0, 10)) {
+          maxReplacements = rec.maxReplacements;
+        } else {
+          warnings.push(
+            `leaderRecycling.maxReplacements must be an integer from 0 to 10 or null; using ${String(maxReplacements)}.`,
+          );
+        }
+      }
+      if (softContextPercent > highWaterPercent) {
+        warnings.push(
+          `leaderRecycling.softContextPercent (${softContextPercent}) must be <= highWaterPercent (${highWaterPercent}); clamping to ${highWaterPercent}.`,
+        );
+        softContextPercent = highWaterPercent;
+      }
+      if (highWaterTokens !== undefined && softContextTokens > highWaterTokens) {
+        warnings.push(
+          `leaderRecycling.softContextTokens (${softContextTokens}) must be <= highWaterTokens (${highWaterTokens}); clamping to ${highWaterTokens}.`,
+        );
+        softContextTokens = highWaterTokens;
+      }
+      return {
+        enabled,
+        mode,
+        softContextPercent,
+        softContextTokens,
+        highWaterPercent,
+        ...(highWaterTokens !== undefined ? { highWaterTokens } : {}),
+        maxReplacements,
+      };
+    },
+    "leader recycling",
+  );
+}
+
+function normalizeCacheWarmingSettings(value: unknown) {
+  const d = DEFAULT_CACHE_WARMING_SETTINGS;
+  return normalizeSection(
+    value,
+    "cacheWarming",
+    () => ({ ...d }),
+    (rec, warnings) => ({
+      enabled: readBool(rec, "enabled", "cacheWarming", d.enabled, warnings),
+      maxWaitDurationMs: readInt(
+        rec,
+        "maxWaitDurationMs",
+        "cacheWarming",
+        d.maxWaitDurationMs,
+        60_000,
+        3_600_000,
+        warnings,
+      ),
+      maxRefreshesPerWait: readInt(rec, "maxRefreshesPerWait", "cacheWarming", d.maxRefreshesPerWait, 1, 30, warnings),
+    }),
+  );
+}
+
+function normalizeMissionCountdownSettings(value: unknown) {
+  const d = DEFAULT_MISSION_COUNTDOWN_SETTINGS;
+  return normalizeSection(
+    value,
+    "missionCountdown",
+    () => ({ ...d }),
+    (rec, warnings) => {
+      const enabled = readBool(rec, "enabled", "missionCountdown", d.enabled, warnings);
+      const requireBeforeSpawn = readBool(
+        rec,
+        "requireBeforeSpawn",
+        "missionCountdown",
+        d.requireBeforeSpawn,
+        warnings,
+      );
+      let minMinutes = d.minMinutes;
+      if (rec.minMinutes !== undefined) {
+        if (
+          typeof rec.minMinutes === "number" &&
+          Number.isFinite(rec.minMinutes) &&
+          rec.minMinutes > 0 &&
+          rec.minMinutes <= 60
+        ) {
+          minMinutes = rec.minMinutes;
+        } else {
+          warnings.push(`missionCountdown.minMinutes must be a positive number <= 60; using ${String(minMinutes)}.`);
+        }
+      }
+      let maxMinutes = d.maxMinutes;
+      if (rec.maxMinutes !== undefined) {
+        if (
+          typeof rec.maxMinutes === "number" &&
+          Number.isFinite(rec.maxMinutes) &&
+          rec.maxMinutes >= minMinutes &&
+          rec.maxMinutes <= 480
+        ) {
+          maxMinutes = rec.maxMinutes;
+        } else {
+          warnings.push(
+            `missionCountdown.maxMinutes must be a number from ${String(minMinutes)} to 480; using ${String(maxMinutes)}.`,
+          );
+        }
+      }
+      if (maxMinutes < minMinutes) maxMinutes = minMinutes;
+      const wrapUpGraceMs = readInt(
+        rec,
+        "wrapUpGraceMs",
+        "missionCountdown",
+        d.wrapUpGraceMs,
+        100,
+        3_600_000,
+        warnings,
+      );
+      return { enabled, requireBeforeSpawn, minMinutes, maxMinutes, wrapUpGraceMs };
+    },
+  );
+}
+
+function normalizeLedgerSettings(value: unknown) {
+  const d = DEFAULT_LEDGER_SETTINGS;
+  return normalizeSection(
+    value,
+    "ledger",
+    () => ({ ...d }),
+    (rec, warnings) => ({
+      enabled: readBool(rec, "enabled", "ledger", d.enabled, warnings),
+      retentionDays: readInt(rec, "retentionDays", "ledger", d.retentionDays, 1, 3650, warnings),
+    }),
+  );
+}
+
+function normalizeBudgetTier(value: unknown, fallback: Readonly<BudgetTierLimits>, prefix: string) {
+  if (value === undefined) return { limits: { ...fallback }, warnings: [] as string[] };
+  if (!isRecord(value)) return { limits: { ...fallback }, warnings: [`${prefix} must be an object; using defaults.`] };
+  const warnings: string[] = [];
+  const limits: BudgetTierLimits = { ...fallback };
+  for (const field of BUDGET_INT_FIELDS) {
+    limits[field] = readInt(value, field, prefix, fallback[field], 1, Number.MAX_SAFE_INTEGER, warnings);
+  }
+  if (value.maxCostUsd !== undefined) {
+    if (typeof value.maxCostUsd === "number" && Number.isFinite(value.maxCostUsd) && value.maxCostUsd > 0) {
+      limits.maxCostUsd = value.maxCostUsd;
     } else {
       warnings.push(`${prefix}.maxCostUsd must be a positive number; using ${String(fallback.maxCostUsd)}.`);
     }
   }
-  return {
-    limits: {
-      maxIterations: positiveInt("maxIterations"),
-      maxDurationMs: positiveInt("maxDurationMs"),
-      maxTokens: positiveInt("maxTokens"),
-      maxCostUsd,
-      maxRepeatedFailures: positiveInt("maxRepeatedFailures"),
-    },
-    warnings,
-  };
+  return { limits, warnings };
 }
 
-function normalizeBudgetSettings(value: unknown): { settings: SwarmBudgetSettings; warnings: string[] } {
-  if (value === undefined) {
-    return {
-      settings: {
-        maxChildren: DEFAULT_SWARM_BUDGET_SETTINGS.maxChildren,
-        standard: { ...DEFAULT_STANDARD_BUDGET },
-        heavy: { ...DEFAULT_HEAVY_BUDGET },
-      },
-      warnings: [],
-    };
-  }
-  if (!isRecord(value)) {
-    return {
-      settings: {
-        maxChildren: DEFAULT_SWARM_BUDGET_SETTINGS.maxChildren,
-        standard: { ...DEFAULT_STANDARD_BUDGET },
-        heavy: { ...DEFAULT_HEAVY_BUDGET },
-      },
-      warnings: ["budget must be an object; using all budget defaults."],
-    };
-  }
-  const warnings: string[] = [];
-  let maxChildren = DEFAULT_SWARM_BUDGET_SETTINGS.maxChildren;
-  if (value.maxChildren !== undefined) {
-    if (
-      typeof value.maxChildren === "number" &&
-      Number.isInteger(value.maxChildren) &&
-      value.maxChildren >= 1 &&
-      value.maxChildren <= 16
-    ) {
-      maxChildren = value.maxChildren;
-    } else {
-      warnings.push(
-        `budget.maxChildren must be an integer from 1 to 16; using ${String(DEFAULT_SWARM_BUDGET_SETTINGS.maxChildren)}.`,
+function normalizeBudgetSettings(value: unknown) {
+  return normalizeSection(
+    value,
+    "budget",
+    () => ({
+      maxChildren: DEFAULT_SWARM_BUDGET_SETTINGS.maxChildren,
+      standard: { ...DEFAULT_STANDARD_BUDGET },
+      heavy: { ...DEFAULT_HEAVY_BUDGET },
+    }),
+    (rec, warnings) => {
+      const maxChildren = readInt(
+        rec,
+        "maxChildren",
+        "budget",
+        DEFAULT_SWARM_BUDGET_SETTINGS.maxChildren,
+        1,
+        16,
+        warnings,
       );
-    }
-  }
-  const standard = normalizeBudgetTier(value.standard, DEFAULT_STANDARD_BUDGET, "budget.standard");
-  const heavy = normalizeBudgetTier(value.heavy, DEFAULT_HEAVY_BUDGET, "budget.heavy");
-  return {
-    settings: { maxChildren, standard: standard.limits, heavy: heavy.limits },
-    warnings: [...warnings, ...standard.warnings, ...heavy.warnings],
-  };
+      const standard = normalizeBudgetTier(rec.standard, DEFAULT_STANDARD_BUDGET, "budget.standard");
+      const heavy = normalizeBudgetTier(rec.heavy, DEFAULT_HEAVY_BUDGET, "budget.heavy");
+      warnings.push(...standard.warnings, ...heavy.warnings);
+      return { maxChildren, standard: standard.limits, heavy: heavy.limits };
+    },
+  );
 }
 
 export function normalizeSwarmSettingsDocument(value: unknown): NormalizedSwarmSettings | undefined {
@@ -506,87 +463,30 @@ export function normalizeSwarmSettingsDocument(value: unknown): NormalizedSwarmS
   const settings: SwarmSettings = { ...DEFAULT_SWARM_SETTINGS };
   const sources = builtInSources();
 
-  if (Object.hasOwn(value, "autoName")) {
-    if (typeof value.autoName !== "boolean") return undefined;
-    settings.autoName = value.autoName;
-    sources.autoName = "user";
+  for (const field of BOOLEAN_FIELDS) {
+    if (Object.hasOwn(value, field)) {
+      if (typeof value[field] !== "boolean") return undefined;
+      settings[field] = value[field];
+      sources[field] = "user";
+    }
+  }
+  for (const field of ["colorPalette", "leaderActivation", "isolation", "reviewPolicy"] as const) {
+    if (Object.hasOwn(value, field)) {
+      const allowed: readonly string[] = ENUM_VALIDATORS[field];
+      if (typeof value[field] !== "string" || !allowed.includes(value[field])) return undefined;
+      assignSetting(settings, field, value[field] as SwarmSettings[typeof field]);
+      sources[field] = "user";
+    }
   }
   if (Object.hasOwn(value, "autoNameModel")) {
-    if (typeof value.autoNameModel !== "string" || !isAutoNameModel(value.autoNameModel.trim())) {
-      return undefined;
-    }
+    if (typeof value.autoNameModel !== "string" || !isAutoNameModel(value.autoNameModel.trim())) return undefined;
     settings.autoNameModel = value.autoNameModel.trim();
     sources.autoNameModel = "user";
   }
-  if (Object.hasOwn(value, "colorPalette")) {
-    if (value.colorPalette !== "muted" && value.colorPalette !== "bright") return undefined;
-    settings.colorPalette = value.colorPalette;
-    sources.colorPalette = "user";
-  }
-  if (Object.hasOwn(value, "confirmSessionLaunch")) {
-    if (typeof value.confirmSessionLaunch !== "boolean") return undefined;
-    settings.confirmSessionLaunch = value.confirmSessionLaunch;
-    sources.confirmSessionLaunch = "user";
-  }
   if (Object.hasOwn(value, "externalCommand")) {
-    if (typeof value.externalCommand !== "string" || value.externalCommand.trim().length === 0) {
-      return undefined;
-    }
+    if (typeof value.externalCommand !== "string" || value.externalCommand.trim().length === 0) return undefined;
     settings.externalCommand = value.externalCommand.trim();
     sources.externalCommand = "user";
-  }
-  if (Object.hasOwn(value, "pinToLeadWorkspace")) {
-    if (typeof value.pinToLeadWorkspace !== "boolean") return undefined;
-    settings.pinToLeadWorkspace = value.pinToLeadWorkspace;
-    sources.pinToLeadWorkspace = "user";
-  }
-  if (Object.hasOwn(value, "exposeLeadMcp")) {
-    if (typeof value.exposeLeadMcp !== "boolean") return undefined;
-    settings.exposeLeadMcp = value.exposeLeadMcp;
-    sources.exposeLeadMcp = "user";
-  }
-  if (Object.hasOwn(value, "leaderActivation")) {
-    if (
-      value.leaderActivation !== "auto" &&
-      value.leaderActivation !== "confirm" &&
-      value.leaderActivation !== "manual"
-    ) {
-      return undefined;
-    }
-    settings.leaderActivation = value.leaderActivation;
-    sources.leaderActivation = "user";
-  }
-  if (Object.hasOwn(value, "isolation")) {
-    if (value.isolation !== "none" && value.isolation !== "worktree") return undefined;
-    settings.isolation = value.isolation;
-    sources.isolation = "user";
-  }
-  if (Object.hasOwn(value, "resourceLeases")) {
-    if (typeof value.resourceLeases !== "boolean") return undefined;
-    settings.resourceLeases = value.resourceLeases;
-    sources.resourceLeases = "user";
-  }
-  const leaderRecycling = normalizeLeaderRecycling(value.leaderRecycling);
-  settings.leaderRecycling = leaderRecycling.settings;
-  if (Object.hasOwn(value, "leaderRecycling")) sources.leaderRecycling = "user";
-  const ledger = normalizeLedgerSettings(value.ledger);
-  settings.ledger = ledger.settings;
-  if (Object.hasOwn(value, "ledger")) sources.ledger = "user";
-  const budget = normalizeBudgetSettings(value.budget);
-  settings.budget = budget.settings;
-  if (Object.hasOwn(value, "budget")) sources.budget = "user";
-  const cacheWarming = normalizeCacheWarmingSettings(value.cacheWarming);
-  settings.cacheWarming = cacheWarming.settings;
-  if (Object.hasOwn(value, "cacheWarming")) sources.cacheWarming = "user";
-  const missionCountdown = normalizeMissionCountdownSettings(value.missionCountdown);
-  settings.missionCountdown = missionCountdown.settings;
-  if (Object.hasOwn(value, "missionCountdown")) sources.missionCountdown = "user";
-  if (Object.hasOwn(value, "reviewPolicy")) {
-    if (value.reviewPolicy !== "off" && value.reviewPolicy !== "suggest" && value.reviewPolicy !== "required") {
-      return undefined;
-    }
-    settings.reviewPolicy = value.reviewPolicy;
-    sources.reviewPolicy = "user";
   }
   if (Object.hasOwn(value, "profilesDir")) {
     if (
@@ -602,7 +502,7 @@ export function normalizeSwarmSettingsDocument(value: unknown): NormalizedSwarmS
   if (Object.hasOwn(value, "allowedProfiles")) {
     if (
       !Array.isArray(value.allowedProfiles) ||
-      value.allowedProfiles.some((item) => typeof item !== "string" || !/^[a-z0-9][a-z0-9_-]{0,63}$/u.test(item))
+      value.allowedProfiles.some((item) => typeof item !== "string" || !PROFILE_ID_RE.test(item))
     ) {
       return undefined;
     }
@@ -610,9 +510,7 @@ export function normalizeSwarmSettingsDocument(value: unknown): NormalizedSwarmS
     sources.allowedProfiles = "user";
   }
   if (Object.hasOwn(value, "workerPiArgs")) {
-    if (!Array.isArray(value.workerPiArgs) || value.workerPiArgs.length > MAX_WORKER_PI_ARGS) {
-      return undefined;
-    }
+    if (!Array.isArray(value.workerPiArgs) || value.workerPiArgs.length > MAX_WORKER_PI_ARGS) return undefined;
     const normalizedArgs: string[] = [];
     for (const item of value.workerPiArgs) {
       if (typeof item !== "string") return undefined;
@@ -626,12 +524,26 @@ export function normalizeSwarmSettingsDocument(value: unknown): NormalizedSwarmS
       ) {
         return undefined;
       }
-      const flagHead = trimmed.includes("=") ? trimmed.slice(0, trimmed.indexOf("=")) : trimmed;
-      if (RESERVED_WORKER_PI_FLAGS.has(flagHead)) return undefined;
+      const eq = trimmed.indexOf("=");
+      if (RESERVED_WORKER_PI_FLAGS.has(eq >= 0 ? trimmed.slice(0, eq) : trimmed)) return undefined;
       normalizedArgs.push(trimmed);
     }
     settings.workerPiArgs = normalizedArgs;
     sources.workerPiArgs = "user";
+  }
+
+  const leaderRecycling = normalizeLeaderRecycling(value.leaderRecycling);
+  const ledger = normalizeLedgerSettings(value.ledger);
+  const budget = normalizeBudgetSettings(value.budget);
+  const cacheWarming = normalizeCacheWarmingSettings(value.cacheWarming);
+  const missionCountdown = normalizeMissionCountdownSettings(value.missionCountdown);
+  settings.leaderRecycling = leaderRecycling.settings;
+  settings.ledger = ledger.settings;
+  settings.budget = budget.settings;
+  settings.cacheWarming = cacheWarming.settings;
+  settings.missionCountdown = missionCountdown.settings;
+  for (const key of ["leaderRecycling", "ledger", "budget", "cacheWarming", "missionCountdown"] as const) {
+    if (Object.hasOwn(value, key)) sources[key] = "user";
   }
   const warnings = [
     ...leaderRecycling.warnings,
@@ -652,18 +564,11 @@ export async function loadSwarmSettings(
     text = await readSettingsDocument(path, signal);
   } catch (error) {
     if (signal?.aborted) throw error;
-    if (isNodeError(error) && error.code === "ENOENT") {
-      return {
-        kind: "missing",
-        path,
-        document: {},
-        settings: defaultSettings(),
-        sources: builtInSources(),
-      };
+    if (isMissingError(error)) {
+      return { kind: "missing", path, document: {}, settings: defaultSettings(), sources: builtInSources() };
     }
-    return invalidLoad(path, formatError(error));
+    return invalidLoad(path, errorMessage(error));
   }
-
   try {
     const document = JSON.parse(text) as unknown;
     const normalized = normalizeSwarmSettingsDocument(document);
@@ -672,7 +577,7 @@ export async function loadSwarmSettings(
     }
     return { kind: "loaded", path, document, ...normalized };
   } catch (error) {
-    return invalidLoad(path, formatError(error));
+    return invalidLoad(path, errorMessage(error));
   }
 }
 
@@ -680,45 +585,23 @@ export function createInMemorySwarmSettingsRuntime(initial: SwarmSettingsPatch =
   const canonicalInitial = normalizePatch(initial);
   let state: SwarmSettingsState = {
     settings: { ...defaultSettings(), ...canonicalInitial },
-    sources: {
-      ...builtInSources(),
-      ...Object.fromEntries(Object.keys(canonicalInitial).map((key) => [key, "user"])),
-    } as Record<SwarmSettingsField, SwarmSettingsSource>,
+    sources: markUserSources(builtInSources(), canonicalInitial),
     canSave: true,
   };
+  let frozenSnapshot = freezeState(state);
   return {
-    get: () => freezeState(state),
+    get: () => frozenSnapshot,
     getPath: () => "",
-    reload: async () => freezeState(state),
+    reload: async () => frozenSnapshot,
     update: async (patch) => {
       const canonical = normalizePatch(patch);
       state = {
         settings: { ...state.settings, ...canonical },
-        sources: {
-          ...state.sources,
-          ...(canonical.autoName !== undefined ? { autoName: "user" as const } : {}),
-          ...(canonical.autoNameModel !== undefined ? { autoNameModel: "user" as const } : {}),
-          ...(canonical.colorPalette !== undefined ? { colorPalette: "user" as const } : {}),
-          ...(canonical.confirmSessionLaunch !== undefined ? { confirmSessionLaunch: "user" as const } : {}),
-          ...(canonical.externalCommand ? { externalCommand: "user" as const } : {}),
-          ...(canonical.pinToLeadWorkspace !== undefined ? { pinToLeadWorkspace: "user" as const } : {}),
-          ...(canonical.workerPiArgs !== undefined ? { workerPiArgs: "user" as const } : {}),
-          ...(canonical.exposeLeadMcp !== undefined ? { exposeLeadMcp: "user" as const } : {}),
-          ...(canonical.leaderActivation !== undefined ? { leaderActivation: "user" as const } : {}),
-          ...(canonical.isolation !== undefined ? { isolation: "user" as const } : {}),
-          ...(canonical.resourceLeases !== undefined ? { resourceLeases: "user" as const } : {}),
-          ...(canonical.leaderRecycling !== undefined ? { leaderRecycling: "user" as const } : {}),
-          ...(canonical.ledger !== undefined ? { ledger: "user" as const } : {}),
-          ...(canonical.budget !== undefined ? { budget: "user" as const } : {}),
-          ...(canonical.cacheWarming !== undefined ? { cacheWarming: "user" as const } : {}),
-          ...(canonical.missionCountdown !== undefined ? { missionCountdown: "user" as const } : {}),
-          ...(canonical.reviewPolicy !== undefined ? { reviewPolicy: "user" as const } : {}),
-          ...(canonical.profilesDir !== undefined ? { profilesDir: "user" as const } : {}),
-          ...(canonical.allowedProfiles !== undefined ? { allowedProfiles: "user" as const } : {}),
-        },
+        sources: markUserSources(state.sources, canonical),
         canSave: true,
       };
-      return freezeState(state);
+      frozenSnapshot = freezeState(state);
+      return frozenSnapshot;
     },
     flush: async () => undefined,
   };
@@ -730,18 +613,16 @@ export function createSwarmSettingsRuntime(options: SwarmSettingsRuntimeOptions 
     resolvedPath ??= typeof options.path === "function" ? options.path() : (options.path ?? swarmSettingsFilePath());
     return resolvedPath;
   };
-  const operations: SwarmSettingsOperations = {
-    writeFile,
-    rename,
-    ...options.operations,
-  };
-  let state: SwarmSettingsState = {
-    settings: defaultSettings(),
-    sources: builtInSources(),
-    canSave: true,
-  };
+  const operations: SwarmSettingsOperations = { writeFile, rename, ...options.operations };
+  let state: SwarmSettingsState = { settings: defaultSettings(), sources: builtInSources(), canSave: true };
+  let frozenSnapshot = freezeState(state);
   let queue = Promise.resolve();
 
+  const setState = (next: SwarmSettingsState): Readonly<SwarmSettingsState> => {
+    state = next;
+    frozenSnapshot = freezeState(next);
+    return frozenSnapshot;
+  };
   const enqueue = <T>(operation: () => Promise<T>): Promise<T> => {
     const result = queue.then(operation, operation);
     queue = result.then(
@@ -752,17 +633,18 @@ export function createSwarmSettingsRuntime(options: SwarmSettingsRuntimeOptions 
   };
 
   return {
-    get: () => freezeState(state),
+    get: () => frozenSnapshot,
     getPath,
     reload(signal) {
       return enqueue(async () => {
         const loaded = await loadSwarmSettings(getPath(), signal);
-        if (loaded.kind === "invalid") {
-          state = { ...state, issue: loaded.issue, canSave: false };
-          return freezeState(state);
-        }
-        state = { settings: loaded.settings, sources: loaded.sources, warnings: loaded.warnings, canSave: true };
-        return freezeState(state);
+        if (loaded.kind === "invalid") return setState({ ...state, issue: loaded.issue, canSave: false });
+        return setState({
+          settings: loaded.settings,
+          sources: loaded.sources,
+          warnings: loaded.warnings,
+          canSave: true,
+        });
       });
     },
     update(patch) {
@@ -770,45 +652,31 @@ export function createSwarmSettingsRuntime(options: SwarmSettingsRuntimeOptions 
         const canonicalPatch = normalizePatch(patch);
         const latest = await loadSwarmSettings(getPath());
         if (latest.kind === "invalid") {
-          state = { ...state, issue: latest.issue, canSave: false };
+          setState({ ...state, issue: latest.issue, canSave: false });
           throw new Error(`Cannot update malformed or invalid settings: ${latest.issue.message}`);
         }
-        const document = { ...latest.document, ...canonicalPatch };
-        if (canonicalPatch.leaderRecycling && isRecord(latest.document.leaderRecycling)) {
-          document.leaderRecycling = {
-            ...latest.document.leaderRecycling,
-            ...canonicalPatch.leaderRecycling,
-          };
-        }
-        if (canonicalPatch.ledger && isRecord(latest.document.ledger)) {
-          document.ledger = {
-            ...latest.document.ledger,
-            ...canonicalPatch.ledger,
-          };
-        }
-        if (canonicalPatch.budget && isRecord(latest.document.budget)) {
-          document.budget = {
-            ...latest.document.budget,
-            ...canonicalPatch.budget,
-          };
-        }
-        if (canonicalPatch.cacheWarming && isRecord(latest.document.cacheWarming)) {
-          document.cacheWarming = {
-            ...latest.document.cacheWarming,
-            ...canonicalPatch.cacheWarming,
-          };
-        }
-        if (canonicalPatch.missionCountdown && isRecord(latest.document.missionCountdown)) {
-          document.missionCountdown = {
-            ...latest.document.missionCountdown,
-            ...canonicalPatch.missionCountdown,
-          };
+        const document: Record<string, unknown> = { ...latest.document, ...canonicalPatch };
+        for (const section of [
+          { key: "leaderRecycling", nested: undefined },
+          { key: "ledger", nested: undefined },
+          { key: "budget", nested: ["standard", "heavy"] as const },
+          { key: "cacheWarming", nested: undefined },
+          { key: "missionCountdown", nested: undefined },
+        ] as const) {
+          const patchSection = canonicalPatch[section.key];
+          const existingSection = latest.document[section.key];
+          if (patchSection && isRecord(existingSection)) {
+            document[section.key] = mergeSectionRecord(
+              existingSection,
+              patchSection as unknown as Record<string, unknown>,
+              section.nested,
+            );
+          }
         }
         const normalized = normalizeSwarmSettingsDocument(document);
         if (!normalized) throw new Error("Refusing to publish invalid Pi Agent Swarm settings.");
         await publishSettingsDocument(document, getPath(), operations);
-        state = { ...normalized, canSave: true };
-        return freezeState(state);
+        return setState({ ...normalized, canSave: true });
       });
     },
     async flush() {
@@ -817,12 +685,42 @@ export function createSwarmSettingsRuntime(options: SwarmSettingsRuntimeOptions 
   };
 }
 
+function mergeSectionRecord(
+  existing: Record<string, unknown>,
+  incoming: Record<string, unknown>,
+  nestedKeys?: readonly string[],
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...existing, ...incoming };
+  if (nestedKeys) {
+    for (const key of nestedKeys) {
+      if (isRecord(existing[key]) && isRecord(incoming[key])) {
+        merged[key] = { ...existing[key], ...incoming[key] };
+      }
+    }
+  }
+  return merged;
+}
+
+function markUserSources(
+  base: Partial<Record<SwarmSettingsField, SwarmSettingsSource>>,
+  patch: SwarmSettingsPatch,
+): Partial<Record<SwarmSettingsField, SwarmSettingsSource>> {
+  const next: Partial<Record<SwarmSettingsField, SwarmSettingsSource>> = { ...base };
+  for (const field of SETTING_FIELDS) {
+    if (patch[field] !== undefined) next[field] = "user";
+  }
+  return next;
+}
+
 function normalizePatch(patch: SwarmSettingsPatch): SwarmSettingsPatch {
   if (!isRecord(patch) || Object.keys(patch).some((key) => !SETTING_FIELD_SET.has(key))) {
     throw new Error("Refusing to update unknown Pi Agent Swarm settings.");
   }
   const normalized = normalizeSwarmSettingsDocument(patch);
-  if (!normalized) throw new Error("Refusing to update invalid Pi Agent Swarm settings.");
+  if (!normalized || (normalized.warnings && normalized.warnings.length > 0)) {
+    const reason = normalized?.warnings?.length ? `: ${normalized.warnings.join(" ")}` : ".";
+    throw new Error(`Refusing to update invalid Pi Agent Swarm settings${reason}`);
+  }
   const canonical: SwarmSettingsPatch = {};
   for (const field of SETTING_FIELDS) {
     if (Object.hasOwn(patch, field)) assignSetting(canonical, field, normalized.settings[field]);
@@ -850,11 +748,7 @@ async function publishSettingsDocument(
   await mkdir(dirname(path), { recursive: true });
   const temporaryPath = join(dirname(path), `.${basename(path)}.${process.pid}.${randomUUID()}.tmp`);
   try {
-    await operations.writeFile(temporaryPath, contents, {
-      encoding: "utf8",
-      flag: "wx",
-      mode: 0o600,
-    });
+    await operations.writeFile(temporaryPath, contents, { encoding: "utf8", flag: "wx", mode: 0o600 });
     await operations.rename(temporaryPath, path);
   } finally {
     await rm(temporaryPath, { force: true }).catch(() => undefined);
@@ -870,9 +764,7 @@ async function readSettingsDocument(path: string, signal?: AbortSignal): Promise
     const [descriptorStats, pathStats] = await Promise.all([handle.stat(), lstat(path)]);
     throwIfAborted(signal);
     if (pathStats.isSymbolicLink()) throw new Error("symbolic links are not accepted");
-    if (!descriptorStats.isFile() || !pathStats.isFile()) {
-      throw new Error("settings path is not a regular file");
-    }
+    if (!descriptorStats.isFile() || !pathStats.isFile()) throw new Error("settings path is not a regular file");
     if (descriptorStats.dev !== pathStats.dev || descriptorStats.ino !== pathStats.ino) {
       throw new Error("settings path changed while it was being opened");
     }
@@ -887,11 +779,9 @@ async function readSettingsDocument(path: string, signal?: AbortSignal): Promise
       if (result.bytesRead === 0) break;
       offset += result.bytesRead;
     }
-    if (offset > MAX_SWARM_SETTINGS_BYTES) {
-      throw new Error(`settings file exceeds ${MAX_SWARM_SETTINGS_BYTES} bytes`);
-    }
+    if (offset > MAX_SWARM_SETTINGS_BYTES) throw new Error(`settings file exceeds ${MAX_SWARM_SETTINGS_BYTES} bytes`);
     try {
-      return new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, offset));
+      return UTF8_DECODER.decode(buffer.subarray(0, offset));
     } catch {
       throw new Error("settings file is not valid UTF-8");
     }
@@ -915,27 +805,9 @@ function invalidLoad(path: string, reason: string): SwarmSettingsLoadResult {
 }
 
 function builtInSources(): Record<SwarmSettingsField, SwarmSettingsSource> {
-  return {
-    autoName: "built-in",
-    autoNameModel: "built-in",
-    colorPalette: "built-in",
-    confirmSessionLaunch: "built-in",
-    externalCommand: "built-in",
-    pinToLeadWorkspace: "built-in",
-    exposeLeadMcp: "built-in",
-    leaderActivation: "built-in",
-    isolation: "built-in",
-    resourceLeases: "built-in",
-    leaderRecycling: "built-in",
-    ledger: "built-in",
-    budget: "built-in",
-    cacheWarming: "built-in",
-    missionCountdown: "built-in",
-    reviewPolicy: "built-in",
-    profilesDir: "built-in",
-    allowedProfiles: "built-in",
-    workerPiArgs: "built-in",
-  };
+  const sources = {} as Record<SwarmSettingsField, SwarmSettingsSource>;
+  for (const field of SETTING_FIELDS) sources[field] = "built-in";
+  return sources;
 }
 
 function defaultSettings(): SwarmSettings {
@@ -976,16 +848,4 @@ function freezeState(state: SwarmSettingsState): Readonly<SwarmSettingsState> {
     sources: Object.freeze({ ...state.sources }),
     ...(state.warnings ? { warnings: Object.freeze([...state.warnings]) } : {}),
   });
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isNodeError(error: unknown): error is NodeJS.ErrnoException {
-  return error instanceof Error && "code" in error;
-}
-
-function formatError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

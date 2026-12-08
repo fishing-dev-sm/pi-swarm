@@ -1,4 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { isRecord } from "./internal-utils.js";
 import type { SwarmLedgerUsage } from "./ledger.js";
 import type { ExternalRuntimeModelEntry, ExternalRuntimeSnapshot } from "./model-catalog.js";
 import type { WorkerRole } from "./profiles.js";
@@ -12,6 +13,12 @@ import type { WorkerRole } from "./profiles.js";
 export const EXTERNAL_RUNTIME_EVENT = "pi-agent-swarm:external-runtime:v1";
 
 export type DirectOrchestrationMode = "solo" | "leader_orchestrator";
+
+type ExtendedUsage = SwarmLedgerUsage & {
+  cachedReadTokens?: number;
+  cachedWriteTokens?: number;
+  thoughtTokens?: number;
+};
 
 export type ExternalRuntimeEventPayload =
   | {
@@ -63,11 +70,7 @@ export type ExternalRuntimeEventPayload =
       stopReason: string;
       error?: string;
       sawQuota?: boolean;
-      usage?: SwarmLedgerUsage & {
-        cachedReadTokens?: number;
-        cachedWriteTokens?: number;
-        thoughtTokens?: number;
-      };
+      usage?: ExtendedUsage;
       toolCalls?: Array<{ id?: string; label: string; status: string }>;
     }
   | {
@@ -79,11 +82,7 @@ export type ExternalRuntimeEventPayload =
       stopReason: string;
       error?: string;
       sawQuota?: boolean;
-      usage?: SwarmLedgerUsage & {
-        cachedReadTokens?: number;
-        cachedWriteTokens?: number;
-        thoughtTokens?: number;
-      };
+      usage?: ExtendedUsage;
     }
   | {
       type: "cancel";
@@ -154,11 +153,7 @@ export type ExternalRuntimeEventPayload =
       compactionCount?: number;
       idleMs?: number;
       model?: string;
-      usage?: SwarmLedgerUsage & {
-        cachedReadTokens?: number;
-        cachedWriteTokens?: number;
-        thoughtTokens?: number;
-      };
+      usage?: ExtendedUsage;
       settled?: boolean;
       aborted?: boolean;
       pendingCount?: number;
@@ -185,11 +180,7 @@ export interface ExternalContextUsageReport {
   compactionCount: number;
   idleMs?: number;
   model?: string;
-  usage?: SwarmLedgerUsage & {
-    cachedReadTokens?: number;
-    cachedWriteTokens?: number;
-    thoughtTokens?: number;
-  };
+  usage?: ExtendedUsage;
   settled: boolean;
   aborted: boolean;
   pendingCount?: number;
@@ -259,16 +250,8 @@ export class ExternalRuntimeHost {
       // Best-effort unsubscribe.
     }
     this.unsubscribe = undefined;
-    for (const [id, waiter] of this.readyWaiters) {
-      this.clearWaiter(waiter);
-      waiter.reject(new Error(`External runtime configure request ${id} cancelled during stop`));
-    }
-    this.readyWaiters.clear();
-    for (const [id, waiter] of this.turnWaiters) {
-      this.clearWaiter(waiter);
-      waiter.reject(new Error(`External runtime turn ${id} cancelled during stop`));
-    }
-    this.turnWaiters.clear();
+    this.rejectAllWaiters(this.readyWaiters, "configure request");
+    this.rejectAllWaiters(this.turnWaiters, "turn");
   }
 
   discover(requesterId: string): void {
@@ -290,46 +273,18 @@ export class ExternalRuntimeHost {
   ): Promise<{ actualModel?: string }> {
     const requestId = this.handlers.randomId("extcfg");
     const timeoutMs = params.timeoutMs ?? 60_000;
-    return new Promise((resolvePromise, rejectPromise) => {
-      if (signal?.aborted) {
-        rejectPromise(new Error("External runtime configure aborted"));
-        return;
-      }
-      const waiter: PendingWaiter<{ actualModel?: string }> = {
-        resolve: resolvePromise,
-        reject: rejectPromise,
-      };
-      waiter.timer = setTimeout(() => {
-        if (!this.readyWaiters.delete(requestId)) return;
-        this.clearWaiter(waiter);
-        rejectPromise(
-          new Error(
-            `External runtime "${params.runtimeId}" did not become ready within ${timeoutMs}ms (is pi-agy-acp loaded?)`,
-          ),
-        );
-      }, timeoutMs);
-      if (signal) {
-        const onAbort = () => {
-          if (!this.readyWaiters.delete(requestId)) return;
-          this.clearWaiter(waiter);
-          rejectPromise(new Error("External runtime configure aborted"));
-        };
-        signal.addEventListener("abort", onAbort, { once: true });
-        waiter.cleanupAbort = () => signal.removeEventListener("abort", onAbort);
-      }
-      this.readyWaiters.set(requestId, waiter);
-      this.emit({
-        type: "configure",
-        requestId,
-        runtimeId: params.runtimeId,
-        sessionId: params.sessionId,
-        cwd: params.cwd,
-        role: params.role,
-        profile: params.profile,
-        modelId: params.modelId,
-        readableDirs: params.readableDirs,
-      });
-    });
+    const { timeoutMs: _timeout, ...rest } = params;
+    return this.awaitEventRequest(
+      this.readyWaiters,
+      requestId,
+      {
+        signal,
+        timeoutMs,
+        abortMessage: "External runtime configure aborted",
+        timeoutMessage: `External runtime "${params.runtimeId}" did not become ready within ${timeoutMs}ms (is pi-agy-acp loaded?)`,
+      },
+      { type: "configure", requestId, ...rest },
+    );
   }
 
   runTurn(
@@ -344,61 +299,27 @@ export class ExternalRuntimeHost {
     signal?: AbortSignal,
   ): Promise<ExternalTurnResult> {
     const requestId = this.handlers.randomId("extturn");
-    return new Promise((resolvePromise, rejectPromise) => {
-      if (signal?.aborted) {
-        rejectPromise(new Error("External runtime turn aborted"));
-        return;
-      }
-      const waiter: PendingWaiter<ExternalTurnResult> = {
-        resolve: resolvePromise,
-        reject: rejectPromise,
-      };
-      if (params.timeoutMs && params.timeoutMs > 0) {
-        waiter.timer = setTimeout(() => {
-          if (!this.turnWaiters.delete(requestId)) return;
-          this.clearWaiter(waiter);
-          this.cancel(params.runtimeId, params.sessionId, requestId);
-          rejectPromise(new Error(`External runtime turn timed out after ${params.timeoutMs}ms`));
-        }, params.timeoutMs);
-      }
-      if (signal) {
-        const onAbort = () => {
-          if (!this.turnWaiters.delete(requestId)) return;
-          this.clearWaiter(waiter);
-          this.cancel(params.runtimeId, params.sessionId, requestId);
-          rejectPromise(new Error("External runtime turn aborted"));
-        };
-        signal.addEventListener("abort", onAbort, { once: true });
-        waiter.cleanupAbort = () => signal.removeEventListener("abort", onAbort);
-      }
-      this.turnWaiters.set(requestId, waiter);
-      this.emit({
-        type: "run_turn",
-        requestId,
-        runtimeId: params.runtimeId,
-        sessionId: params.sessionId,
-        prompt: params.prompt,
-        messageId: params.messageId,
-        fromSessionId: params.fromSessionId,
-      });
-    });
+    const { timeoutMs, ...rest } = params;
+    return this.awaitEventRequest(
+      this.turnWaiters,
+      requestId,
+      {
+        signal,
+        timeoutMs,
+        abortMessage: "External runtime turn aborted",
+        timeoutMessage: `External runtime turn timed out after ${timeoutMs}ms`,
+        onCancel: () => this.cancel(params.runtimeId, params.sessionId, requestId),
+      },
+      { type: "run_turn", requestId, ...rest },
+    );
   }
 
   cancel(runtimeId: string, sessionId: string, requestId?: string): void {
-    this.emit({
-      type: "cancel",
-      runtimeId,
-      sessionId,
-      ...(requestId ? { requestId } : {}),
-    });
+    this.emit({ type: "cancel", runtimeId, sessionId, ...(requestId ? { requestId } : {}) });
   }
 
   shutdown(runtimeId: string, sessionId: string): void {
-    this.emit({
-      type: "shutdown",
-      runtimeId,
-      sessionId,
-    });
+    this.emit({ type: "shutdown", runtimeId, sessionId });
   }
 
   deliverToDirect(params: {
@@ -465,31 +386,16 @@ export class ExternalRuntimeHost {
   ): Promise<{ actualModel?: string }> {
     const requestId = this.handlers.randomId("extrestore");
     const timeoutMs = params.timeoutMs ?? 60_000;
-    return new Promise((resolvePromise, rejectPromise) => {
-      if (signal?.aborted) {
-        rejectPromise(new Error("External runtime direct restore aborted"));
-        return;
-      }
-      const waiter: PendingWaiter<{ actualModel?: string }> = {
-        resolve: resolvePromise,
-        reject: rejectPromise,
-      };
-      waiter.timer = setTimeout(() => {
-        if (!this.readyWaiters.delete(requestId)) return;
-        this.clearWaiter(waiter);
-        rejectPromise(new Error(`External runtime "${params.runtimeId}" did not restore within ${timeoutMs}ms`));
-      }, timeoutMs);
-      if (signal) {
-        const onAbort = () => {
-          if (!this.readyWaiters.delete(requestId)) return;
-          this.clearWaiter(waiter);
-          rejectPromise(new Error("External runtime direct restore aborted"));
-        };
-        signal.addEventListener("abort", onAbort, { once: true });
-        waiter.cleanupAbort = () => signal.removeEventListener("abort", onAbort);
-      }
-      this.readyWaiters.set(requestId, waiter);
-      this.emit({
+    return this.awaitEventRequest(
+      this.readyWaiters,
+      requestId,
+      {
+        signal,
+        timeoutMs,
+        abortMessage: "External runtime direct restore aborted",
+        timeoutMessage: `External runtime "${params.runtimeId}" did not restore within ${timeoutMs}ms`,
+      },
+      {
         type: "direct_restore",
         requestId,
         runtimeId: params.runtimeId,
@@ -501,8 +407,53 @@ export class ExternalRuntimeHost {
         ...(params.missionActive !== undefined ? { missionActive: params.missionActive } : {}),
         ...(params.requireMissionStart !== undefined ? { requireMissionStart: params.requireMissionStart } : {}),
         handoffPrompt: params.handoffPrompt,
-      });
+      },
+    );
+  }
+
+  private awaitEventRequest<T>(
+    waiters: Map<string, PendingWaiter<T>>,
+    requestId: string,
+    options: {
+      signal?: AbortSignal;
+      timeoutMs?: number;
+      abortMessage: string;
+      timeoutMessage: string;
+      onCancel?: () => void;
+    },
+    payload: ExternalRuntimeEventPayload,
+  ): Promise<T> {
+    return new Promise((resolvePromise, rejectPromise) => {
+      if (options.signal?.aborted) {
+        rejectPromise(new Error(options.abortMessage));
+        return;
+      }
+      const waiter: PendingWaiter<T> = { resolve: resolvePromise, reject: rejectPromise };
+      const fail = (message: string) => {
+        if (!waiters.delete(requestId)) return;
+        this.clearWaiter(waiter);
+        options.onCancel?.();
+        rejectPromise(new Error(message));
+      };
+      if (options.timeoutMs && options.timeoutMs > 0) {
+        waiter.timer = setTimeout(() => fail(options.timeoutMessage), options.timeoutMs);
+      }
+      if (options.signal) {
+        const onAbort = () => fail(options.abortMessage);
+        options.signal.addEventListener("abort", onAbort, { once: true });
+        waiter.cleanupAbort = () => options.signal?.removeEventListener("abort", onAbort);
+      }
+      waiters.set(requestId, waiter);
+      this.emit(payload);
     });
+  }
+
+  private rejectAllWaiters<T>(waiters: Map<string, PendingWaiter<T>>, label: string): void {
+    for (const [id, waiter] of waiters) {
+      this.clearWaiter(waiter);
+      waiter.reject(new Error(`External runtime ${label} ${id} cancelled during stop`));
+    }
+    waiters.clear();
   }
 
   private emit(payload: ExternalRuntimeEventPayload): void {
@@ -512,18 +463,13 @@ export class ExternalRuntimeHost {
   }
 
   private handleEvent(raw: unknown): void {
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
-    const msg = raw as Record<string, unknown>;
+    if (!isRecord(raw)) return;
+    const msg = raw;
     const type = msg.type;
     if ((type === "register" || type === "models_snapshot") && typeof msg.runtimeId === "string") {
       const models: ExternalRuntimeModelEntry[] = Array.isArray(msg.models)
         ? msg.models
-            .filter(
-              (item): item is ExternalRuntimeModelEntry =>
-                Boolean(item) &&
-                typeof item === "object" &&
-                typeof (item as Record<string, unknown>).modelId === "string",
-            )
+            .filter((item): item is ExternalRuntimeModelEntry => isRecord(item) && typeof item.modelId === "string")
             .map((item) => ({
               modelId: item.modelId,
               ...(typeof item.label === "string" ? { label: item.label } : {}),
@@ -543,19 +489,16 @@ export class ExternalRuntimeHost {
     }
 
     if (type === "direct_state" && typeof msg.runtimeId === "string" && typeof msg.active === "boolean") {
+      const pendingCount = nonNegInt(msg.pendingCount);
       this.handlers.onDirectState?.({
         runtimeId: msg.runtimeId,
         ...(typeof msg.sessionId === "string" ? { sessionId: msg.sessionId } : {}),
         active: msg.active,
-        ...(typeof msg.model === "string" && msg.model.length > 0 ? { model: msg.model } : {}),
-        ...(typeof msg.thoughtLevel === "string" && msg.thoughtLevel.length > 0
-          ? { thoughtLevel: msg.thoughtLevel }
-          : {}),
-        ...(typeof msg.mode === "string" && msg.mode.length > 0 ? { mode: msg.mode } : {}),
+        ...(nonEmptyStr(msg.model) ? { model: msg.model } : {}),
+        ...(nonEmptyStr(msg.thoughtLevel) ? { thoughtLevel: msg.thoughtLevel } : {}),
+        ...(nonEmptyStr(msg.mode) ? { mode: msg.mode } : {}),
         ...(typeof msg.busy === "boolean" ? { busy: msg.busy } : {}),
-        ...(typeof msg.pendingCount === "number" && Number.isInteger(msg.pendingCount) && msg.pendingCount >= 0
-          ? { pendingCount: msg.pendingCount }
-          : {}),
+        ...(pendingCount !== undefined ? { pendingCount } : {}),
         updatedAt: this.handlers.now(),
       });
       return;
@@ -568,62 +511,33 @@ export class ExternalRuntimeHost {
           : 1_048_576;
       const tokens =
         typeof msg.tokens === "number" && Number.isFinite(msg.tokens) && msg.tokens >= 0 ? msg.tokens : null;
-      const completedTurns =
-        typeof msg.completedTurns === "number" && Number.isInteger(msg.completedTurns) && msg.completedTurns >= 0
-          ? msg.completedTurns
-          : 0;
-      const compactionCount =
-        typeof msg.compactionCount === "number" && Number.isInteger(msg.compactionCount) && msg.compactionCount >= 0
-          ? msg.compactionCount
-          : 0;
-      const rawUsage =
-        msg.usage && typeof msg.usage === "object" && !Array.isArray(msg.usage)
-          ? (msg.usage as Record<string, unknown>)
-          : undefined;
-      const usage = rawUsage
-        ? {
-            ...(typeof rawUsage.inputTokens === "number" ? { inputTokens: rawUsage.inputTokens } : {}),
-            ...(typeof rawUsage.outputTokens === "number" ? { outputTokens: rawUsage.outputTokens } : {}),
-            ...(typeof rawUsage.totalTokens === "number" ? { totalTokens: rawUsage.totalTokens } : {}),
-            ...(typeof rawUsage.costUsd === "number" ? { costUsd: rawUsage.costUsd } : {}),
-            ...(typeof rawUsage.cachedReadTokens === "number" ? { cachedReadTokens: rawUsage.cachedReadTokens } : {}),
-            ...(typeof rawUsage.cachedWriteTokens === "number"
-              ? { cachedWriteTokens: rawUsage.cachedWriteTokens }
-              : {}),
-            ...(typeof rawUsage.thoughtTokens === "number" ? { thoughtTokens: rawUsage.thoughtTokens } : {}),
-          }
-        : undefined;
+      const usage = parseUsage(msg.usage, true);
+      const pendingCount = nonNegInt(msg.pendingCount);
       this.handlers.onContextUsage?.({
         runtimeId: msg.runtimeId,
         ...(typeof msg.sessionId === "string" ? { sessionId: msg.sessionId } : {}),
         tokens,
         contextWindow,
-        completedTurns,
-        compactionCount,
+        completedTurns: nonNegInt(msg.completedTurns) ?? 0,
+        compactionCount: nonNegInt(msg.compactionCount) ?? 0,
         ...(typeof msg.idleMs === "number" && Number.isFinite(msg.idleMs) && msg.idleMs >= 0
           ? { idleMs: msg.idleMs }
           : {}),
-        ...(typeof msg.model === "string" && msg.model.length > 0 ? { model: msg.model } : {}),
+        ...(nonEmptyStr(msg.model) ? { model: msg.model } : {}),
         ...(usage ? { usage } : {}),
         settled: msg.settled === true,
         aborted: msg.aborted === true,
-        ...(typeof msg.pendingCount === "number" && Number.isInteger(msg.pendingCount) && msg.pendingCount >= 0
-          ? { pendingCount: msg.pendingCount }
-          : {}),
+        ...(pendingCount !== undefined ? { pendingCount } : {}),
         updatedAt: this.handlers.now(),
       });
       return;
     }
 
     if (type === "ready" && typeof msg.requestId === "string") {
-      const waiter = this.readyWaiters.get(msg.requestId);
+      const waiter = this.takeWaiter(this.readyWaiters, msg.requestId);
       if (!waiter) return;
-      this.readyWaiters.delete(msg.requestId);
-      this.clearWaiter(waiter);
       if (msg.ok === true) {
-        waiter.resolve({
-          ...(typeof msg.actualModel === "string" ? { actualModel: msg.actualModel } : {}),
-        });
+        waiter.resolve({ ...(typeof msg.actualModel === "string" ? { actualModel: msg.actualModel } : {}) });
       } else {
         waiter.reject(new Error(typeof msg.error === "string" ? msg.error : "External runtime failed to configure"));
       }
@@ -631,26 +545,13 @@ export class ExternalRuntimeHost {
     }
 
     if (type === "turn_completed" && typeof msg.requestId === "string") {
-      const waiter = this.turnWaiters.get(msg.requestId);
+      const waiter = this.takeWaiter(this.turnWaiters, msg.requestId);
       if (!waiter) return;
-      this.turnWaiters.delete(msg.requestId);
-      this.clearWaiter(waiter);
-      const rawUsage =
-        msg.usage && typeof msg.usage === "object" && !Array.isArray(msg.usage)
-          ? (msg.usage as Record<string, unknown>)
-          : undefined;
-      const usage: SwarmLedgerUsage | undefined = rawUsage
-        ? {
-            ...(typeof rawUsage.inputTokens === "number" ? { inputTokens: rawUsage.inputTokens } : {}),
-            ...(typeof rawUsage.outputTokens === "number" ? { outputTokens: rawUsage.outputTokens } : {}),
-            ...(typeof rawUsage.totalTokens === "number" ? { totalTokens: rawUsage.totalTokens } : {}),
-            ...(typeof rawUsage.costUsd === "number" ? { costUsd: rawUsage.costUsd } : {}),
-          }
-        : undefined;
       const toolCalls = Array.isArray(msg.toolCalls)
         ? msg.toolCalls
-            .filter((item): item is { id?: string; label: string; status: string } =>
-              Boolean(item && typeof item === "object" && typeof (item as Record<string, unknown>).label === "string"),
+            .filter(
+              (item): item is { id?: string; label: string; status: string } =>
+                isRecord(item) && typeof item.label === "string",
             )
             .map((item) => ({
               ...(typeof item.id === "string" ? { id: item.id } : {}),
@@ -658,42 +559,25 @@ export class ExternalRuntimeHost {
               status: typeof item.status === "string" ? item.status : "done",
             }))
         : [];
-      waiter.resolve({
-        ok: msg.ok === true,
-        text: typeof msg.text === "string" ? msg.text : "",
-        stopReason: typeof msg.stopReason === "string" ? msg.stopReason : "end_turn",
-        ...(typeof msg.error === "string" ? { error: msg.error } : {}),
-        sawQuota: msg.sawQuota === true,
-        ...(usage ? { usage } : {}),
-        toolCalls,
-      });
+      waiter.resolve({ ...parseTurnBase(msg), toolCalls });
       return;
     }
 
     if (type === "worker_input_completed" && typeof msg.runtimeId === "string" && typeof msg.sessionId === "string") {
-      const rawUsage =
-        msg.usage && typeof msg.usage === "object" && !Array.isArray(msg.usage)
-          ? (msg.usage as Record<string, unknown>)
-          : undefined;
-      const usage: SwarmLedgerUsage | undefined = rawUsage
-        ? {
-            ...(typeof rawUsage.inputTokens === "number" ? { inputTokens: rawUsage.inputTokens } : {}),
-            ...(typeof rawUsage.outputTokens === "number" ? { outputTokens: rawUsage.outputTokens } : {}),
-            ...(typeof rawUsage.totalTokens === "number" ? { totalTokens: rawUsage.totalTokens } : {}),
-            ...(typeof rawUsage.costUsd === "number" ? { costUsd: rawUsage.costUsd } : {}),
-          }
-        : undefined;
       this.handlers.onWorkerInputCompleted?.({
         runtimeId: msg.runtimeId,
         sessionId: msg.sessionId,
-        ok: msg.ok === true,
-        text: typeof msg.text === "string" ? msg.text : "",
-        stopReason: typeof msg.stopReason === "string" ? msg.stopReason : "end_turn",
-        ...(typeof msg.error === "string" ? { error: msg.error } : {}),
-        sawQuota: msg.sawQuota === true,
-        ...(usage ? { usage } : {}),
+        ...parseTurnBase(msg),
       });
     }
+  }
+
+  private takeWaiter<T>(waiters: Map<string, PendingWaiter<T>>, requestId: string): PendingWaiter<T> | undefined {
+    const waiter = waiters.get(requestId);
+    if (!waiter) return undefined;
+    waiters.delete(requestId);
+    this.clearWaiter(waiter);
+    return waiter;
   }
 
   private clearWaiter<T>(waiter: PendingWaiter<T>): void {
@@ -704,4 +588,40 @@ export class ExternalRuntimeHost {
     waiter.cleanupAbort?.();
     waiter.cleanupAbort = undefined;
   }
+}
+
+function nonEmptyStr(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+function nonNegInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : undefined;
+}
+
+function parseUsage(raw: unknown, extended: true): ExtendedUsage | undefined;
+function parseUsage(raw: unknown, extended?: false): SwarmLedgerUsage | undefined;
+function parseUsage(raw: unknown, extended = false): ExtendedUsage | undefined {
+  if (!isRecord(raw)) return undefined;
+  const out: ExtendedUsage = {};
+  for (const key of ["inputTokens", "outputTokens", "totalTokens", "costUsd"] as const) {
+    if (typeof raw[key] === "number") out[key] = raw[key];
+  }
+  if (extended) {
+    for (const key of ["cachedReadTokens", "cachedWriteTokens", "thoughtTokens"] as const) {
+      if (typeof raw[key] === "number") out[key] = raw[key];
+    }
+  }
+  return out;
+}
+
+function parseTurnBase(msg: Record<string, unknown>): Omit<ExternalTurnResult, "toolCalls"> {
+  const usage = parseUsage(msg.usage);
+  return {
+    ok: msg.ok === true,
+    text: typeof msg.text === "string" ? msg.text : "",
+    stopReason: typeof msg.stopReason === "string" ? msg.stopReason : "end_turn",
+    ...(typeof msg.error === "string" ? { error: msg.error } : {}),
+    sawQuota: msg.sawQuota === true,
+    ...(usage ? { usage } : {}),
+  };
 }

@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { Dirent } from "node:fs";
-import { readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { readdir, readFile, realpath, rm, stat } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type {
@@ -68,15 +68,35 @@ import {
   ExternalRuntimeHost,
   type ExternalWorkerInputResult,
 } from "./external-runtime.js";
-import { type FanoutBranchSpec, type FanoutJoinSummary, joinFanoutBranches, precheckFanoutBatch } from "./fanout.js";
+import {
+  type FanoutBranchSpec,
+  FanoutConcurrencyError,
+  type FanoutJoinSummary,
+  joinFanoutBranches,
+  precheckFanoutBatch,
+} from "./fanout.js";
 import { buildRosterBadge, DEFAULT_TERMINAL_COLUMNS, type LeaderGenerationBadgeInfo } from "./footer.js";
+import {
+  abortableSleep,
+  abortError,
+  combineSignals,
+  extractJsonCandidates,
+  isMissingError,
+  isRecord,
+  pickDefined,
+  throwIfAborted,
+  truncateUtf8Bytes,
+  writeFileAtomic,
+} from "./internal-utils.js";
 import { consumeLaunchEnvelope, launchEnvelopeEnvironment, type SwarmLaunchEnvelope } from "./launch-envelope.js";
 import { createPiLauncher, type PiLauncher } from "./launcher.js";
 import { LeadMcpBridge } from "./lead-mcp-bridge.js";
 import {
+  EXECUTE_TOOL_ALIASES,
   evaluateLeaderToolCallGuard,
   formatLeaderNoMissionAnchor,
   LEADER_NO_MISSION_ANCHOR_CUSTOM_TYPE,
+  WRITE_TOOL_ALIASES,
 } from "./leader-guard.js";
 import type { LeaderHandoffBridgeEntry } from "./leader-handoff-bridge.js";
 import {
@@ -165,7 +185,7 @@ import {
   type SwarmMessageMode,
   type SwarmPeerDescription,
 } from "./protocol.js";
-import { putReloadHandoff, takeReloadHandoff } from "./reload-handoff.js";
+import { putReloadHandoff, type ReloadPendingReviewTask, takeReloadHandoff } from "./reload-handoff.js";
 import { SWARM_MESSAGE_TYPE, type SwarmMessageDetails } from "./renderer.js";
 import { type AcquiredResourceLease, ResourceLeaseManager } from "./resource-lease.js";
 import {
@@ -212,6 +232,12 @@ const LEADER_VERTICAL_CAPABILITIES_CUSTOM_TYPE = "pi-agent-swarm:vertical-capabi
 const DEFAULT_LAUNCH_TIMEOUT_MS = 15_000;
 const DEFAULT_POLL_INTERVAL_MS = 100;
 const RELOAD_HANDOFF_TTL_MS = 30_000;
+
+type ClosedMissionRecord = SwarmMissionRecord & {
+  state: "completed" | "auto_completed" | "closed_by_handoff";
+  outcome: "achieved" | "with_residuals" | "handoff";
+  completedAt: number;
+};
 
 export interface SwarmTransportPort {
   start(signal?: AbortSignal): Promise<void>;
@@ -471,21 +497,13 @@ export class SwarmController {
   private readonly quotaSeenByModel = new Map<string, number>();
   private activeDirectRuntime: ExternalDirectState | undefined;
   private externalLeaderUsage: ExternalContextUsageReport | undefined;
-  private readonly pendingReviewTasks = new Map<
-    string,
-    {
-      implementerSessionId: string;
-      implementerName: string;
-      implementerModel: string;
-      implementerProfile: string;
-      recommendedReviewerProfile?: string;
-    }
-  >();
+  private readonly pendingReviewTasks = new Map<string, ReloadPendingReviewTask>();
   private activeMission: SwarmMissionRecord | undefined;
   private missionTimer: ReturnType<typeof setTimeout> | undefined;
   private missionTicker: ReturnType<typeof setTimeout> | undefined;
   private lastRosterBadgeWidth = 0;
-  private lastLeaderGenWidth = 0;
+  private lastRosterBadgeKey = "";
+  private lastRosterBadge = "";
   private lastTransientStatusWidth = 0;
   private postTimeoutHandoffRequired = false;
   private leaderGenerationNumber: number | undefined;
@@ -511,6 +529,7 @@ export class SwarmController {
       readableDirs?: string[];
       leases?: AcquiredResourceLease[];
       worktree?: ProvisionedWorktree;
+      terminated?: boolean;
     }
   >();
   private relayChain: Promise<void> = Promise.resolve();
@@ -567,19 +586,16 @@ export class SwarmController {
           };
         }
         if (report.settled) {
-          const totalTokens =
-            report.usage?.totalTokens ??
-            (typeof report.usage?.inputTokens === "number" || typeof report.usage?.outputTokens === "number"
-              ? (report.usage?.inputTokens ?? 0) + (report.usage?.outputTokens ?? 0)
-              : report.tokens);
           this.recordLedger(ctx.cwd, {
             event: "run_completed",
-            task_id: `lead:${activeSid}`,
-            role: "lead",
-            profile: this.sessionProfile,
-            engine: report.runtimeId === "agy" ? "agy" : "pi",
-            model: report.model ? `${report.runtimeId}:${report.model}` : this.currentModelRef(ctx),
-            tokens: totalTokens ?? null,
+            ...this.taskLedgerBase(
+              `lead:${activeSid}`,
+              "lead",
+              this.sessionProfile,
+              report.runtimeId === "agy" ? "agy" : "pi",
+              report.model ? `${report.runtimeId}:${report.model}` : this.currentModelRef(ctx),
+            ),
+            tokens: computeTotalTokens(report.usage, report.tokens),
             wallclock_ms: 0,
             cost_usd: report.usage?.costUsd ?? null,
             stop_reason: report.aborted ? "aborted" : "end_turn",
@@ -649,41 +665,10 @@ export class SwarmController {
         return this.externalLeaderUsage?.pendingCount ?? 0;
       },
       isPostTimeoutHandoffPending: () => this.postTimeoutHandoffRequired,
-      clearExternalLeaderQueue: (ctx, replaceTag) => {
-        if (!this.isExternalDirectLeadActive(ctx) || !this.activeDirectRuntime) return;
-        this.externalRuntime.clearDirectQueue({
-          runtimeId: this.activeDirectRuntime.runtimeId,
-          sessionId: ctx.sessionManager.getSessionId(),
-          ...(replaceTag ? { replaceTag } : {}),
-        });
-      },
-      deliverExternalLeaderPrompt: (ctx, prompt, source, replaceTag) => {
-        if (!this.isExternalDirectLeadActive(ctx) || !this.activeDirectRuntime) return false;
-        this.externalRuntime.deliverToDirect({
-          runtimeId: this.activeDirectRuntime.runtimeId,
-          sessionId: ctx.sessionManager.getSessionId(),
-          prompt,
-          source,
-          ...(replaceTag ? { replaceTag } : {}),
-        });
-        return true;
-      },
-      restoreExternalLeader: async (ctx, ext, handoffPrompt) => {
-        await this.externalRuntime.restoreDirect(
-          {
-            runtimeId: ext.runtimeId,
-            sessionId: ctx.sessionManager.getSessionId(),
-            ...(ext.model ? { model: ext.model } : {}),
-            ...(ext.thoughtLevel ? { thoughtLevel: ext.thoughtLevel } : {}),
-            ...(ext.mode ? { mode: ext.mode } : {}),
-            orchestrationMode: "leader_orchestrator",
-            missionActive: false,
-            requireMissionStart: this.isMissionStartRequired(),
-            handoffPrompt,
-          },
-          this.controller.signal,
-        );
-      },
+      clearExternalLeaderQueue: (ctx, replaceTag) => this.clearDirectQueue(ctx, replaceTag),
+      deliverExternalLeaderPrompt: (ctx, prompt, source, replaceTag) =>
+        this.deliverDirect(ctx, { prompt, source, ...(replaceTag ? { replaceTag } : {}) }),
+      restoreExternalLeader: (ctx, ext, handoffPrompt) => this.restoreExternalLeader(ctx, ext, handoffPrompt),
       restoreLeaderControl: (ctx, entry) => this.restoreLeaderControl(ctx, entry),
       commitLeaderControl: (ctx, entry) => this.commitLeaderControl(ctx, entry),
       completeLeaderRestore: (ctx) => this.completeLeaderRestore(ctx),
@@ -716,6 +701,27 @@ export class SwarmController {
     });
   }
 
+  private async restoreExternalLeader(
+    ctx: ExtensionContext,
+    ext: Pick<ExternalDirectState, "runtimeId" | "model" | "thoughtLevel" | "mode">,
+    handoffPrompt: string,
+  ): Promise<void> {
+    await this.externalRuntime.restoreDirect(
+      {
+        runtimeId: ext.runtimeId,
+        sessionId: ctx.sessionManager.getSessionId(),
+        ...(ext.model ? { model: ext.model } : {}),
+        ...(ext.thoughtLevel ? { thoughtLevel: ext.thoughtLevel } : {}),
+        ...(ext.mode ? { mode: ext.mode } : {}),
+        orchestrationMode: "leader_orchestrator",
+        missionActive: false,
+        requireMissionStart: this.isMissionStartRequired(),
+        handoffPrompt,
+      },
+      this.controller.signal,
+    );
+  }
+
   async sessionStart(
     event: Pick<SessionStartEvent, "reason" | "previousSessionFile">,
     ctx: ExtensionContext,
@@ -733,22 +739,9 @@ export class SwarmController {
     // The successor controller owns its own gate release; the predecessor closure is torn down by
     // Pi before withSession runs, so it cannot open this gate.
     registerLeaderRestoreGate(ctx.sessionManager, () => this.leaderRuntime.completeRestoreGate(ctx));
-    registerLeaderExternalRestorer(ctx.sessionManager, async (ext, handoffPrompt) => {
-      await this.externalRuntime.restoreDirect(
-        {
-          runtimeId: ext.runtimeId,
-          sessionId: ctx.sessionManager.getSessionId(),
-          ...(ext.model ? { model: ext.model } : {}),
-          ...(ext.thoughtLevel ? { thoughtLevel: ext.thoughtLevel } : {}),
-          ...(ext.mode ? { mode: ext.mode } : {}),
-          orchestrationMode: "leader_orchestrator",
-          missionActive: false,
-          requireMissionStart: this.isMissionStartRequired(),
-          handoffPrompt,
-        },
-        this.controller.signal,
-      );
-    });
+    registerLeaderExternalRestorer(ctx.sessionManager, (ext, handoffPrompt) =>
+      this.restoreExternalLeader(ctx, ext, handoffPrompt),
+    );
     this.color = undefined;
     this.parentSessionId = undefined;
     this.leadSessionId = undefined;
@@ -776,7 +769,6 @@ export class SwarmController {
     this.stopMissionTimers();
     this.activeMission = undefined;
     this.lastRosterBadgeWidth = 0;
-    this.lastLeaderGenWidth = 0;
     this.lastTransientStatusWidth = 0;
     this.postTimeoutHandoffRequired = false;
     this.leaderGenerationNumber = undefined;
@@ -843,37 +835,23 @@ export class SwarmController {
     }
     const handoff = event.reason === "reload" ? takeReloadHandoff(owner, this.deps.now()) : undefined;
     this.parentSessionId = envelope?.parentSessionId ?? handoff?.parentSessionId;
-    if (!envelope && !handoff) {
+    const source = envelope ?? handoff;
+    if (!source) {
       const persistedLead = hasPersistedLeaderActivation(ctx);
-      if (persistedLead) {
-        if (!this.pi.getSessionName()) {
-          this.pi.setSessionName(`MANAGER-${ctx.sessionManager.getSessionId().slice(0, 8)}`);
-        }
-        this.sessionRole = "lead";
-        this.defaultLead = true;
-        this.autoNameEligible = true;
-        this.activateSwarmToolsForRole(ctx);
-        await this.syncLeadMcpBridge(ctx, owner, ownerGeneration);
-        await this.restoreLeaderGenerationFromLineage(ctx, owner, ownerGeneration);
-        if (!this.isCurrent(owner, ownerGeneration)) return;
-        if (event.reason === "reload") {
-          await this.restoreMissionOnReload(ctx, owner, ownerGeneration);
-          if (!this.isCurrent(owner, ownerGeneration)) return;
-        }
-        this.syncExternalDirectPolicy(ctx);
-        await this.renderFooterStatus(ctx);
-        return;
-      }
-      // A human-started session begins in SOLO mode: no LEADER badge, no swarm tool
-      // guidelines, and no leader recycling until explicitly activated via swarm_activate
-      // or /swarm start.
       if (!this.pi.getSessionName()) {
-        this.pi.setSessionName(`SOLO-${ctx.sessionManager.getSessionId().slice(0, 8)}`);
+        this.pi.setSessionName(
+          `${persistedLead ? "MANAGER" : "SOLO"}-${ctx.sessionManager.getSessionId().slice(0, 8)}`,
+        );
       }
-      this.sessionRole = "solo";
-      this.defaultLead = false;
+      this.sessionRole = persistedLead ? "lead" : "solo";
+      this.defaultLead = persistedLead;
       this.autoNameEligible = true;
+      if (persistedLead) this.activateSwarmToolsForRole(ctx);
       await this.syncLeadMcpBridge(ctx, owner, ownerGeneration);
+      if (persistedLead) {
+        await this.restoreLeaderState(ctx, owner, ownerGeneration, event.reason === "reload");
+        if (!this.isCurrent(owner, ownerGeneration)) return;
+      }
       this.syncExternalDirectPolicy(ctx);
       await this.renderFooterStatus(ctx);
       return;
@@ -881,14 +859,15 @@ export class SwarmController {
     try {
       if (envelope?.childName) this.pi.setSessionName(envelope.childName);
       if (envelope?.childColor) this.color = envelope.childColor;
-      if (envelope) {
-        this.sessionRole = envelope.role ?? "implementer";
-        this.sessionProfile = envelope.profile ?? "default";
-        this.sessionRuntime = envelope.runtime ?? "pi";
-        this.sessionRuntimeModel = envelope.runtimeModel;
-        this.sessionReadableDirs = envelope.readableDirs ? [...envelope.readableDirs] : [];
-      } else if (handoff) {
-        this.sessionRole = handoff.role ?? (hasPersistedLeaderActivation(ctx) ? "lead" : "implementer");
+      this.sessionRole = envelope
+        ? (envelope.role ?? "implementer")
+        : (handoff?.role ?? (hasPersistedLeaderActivation(ctx) ? "lead" : "implementer"));
+      this.sessionProfile = source.profile ?? "default";
+      this.sessionRuntime = source.runtime ?? "pi";
+      this.sessionRuntimeModel = source.runtimeModel;
+      this.sessionReadableDirs = source.readableDirs ? [...source.readableDirs] : [];
+      if (!envelope && handoff?.pendingReviewTasks) {
+        for (const [taskId, info] of handoff.pendingReviewTasks) this.pendingReviewTasks.set(taskId, info);
       }
       // A reload drops the envelope, so restore the identity saved at shutdown: the color
       // always (sessionStart reset it), and the name only if the session manager lost it.
@@ -901,20 +880,18 @@ export class SwarmController {
           throw new Error("The requested parent model could not be activated in the child");
         }
         if (!this.isCurrent(owner, ownerGeneration)) return;
-        if (envelope.model.thinkingLevel) {
-          this.pi.setThinkingLevel(envelope.model.thinkingLevel);
-        }
+        if (envelope.model.thinkingLevel) this.pi.setThinkingLevel(envelope.model.thinkingLevel);
       }
-      if (envelope?.runtime === "agy" && envelope.runtimeModel) {
+      if (this.sessionRuntime === "agy" && this.sessionRuntimeModel) {
         await this.externalRuntime.configure(
           {
             runtimeId: "agy",
             sessionId: ctx.sessionManager.getSessionId(),
             cwd: ctx.cwd,
-            role: envelope.role ?? "implementer",
-            profile: envelope.profile ?? "default",
-            modelId: envelope.runtimeModel,
-            readableDirs: envelope.readableDirs ?? [],
+            role: isWorkerRole(this.sessionRole) ? this.sessionRole : "implementer",
+            profile: this.sessionProfile,
+            modelId: this.sessionRuntimeModel,
+            readableDirs: this.sessionReadableDirs,
           },
           this.controller.signal,
         );
@@ -937,12 +914,8 @@ export class SwarmController {
       this.activateSwarmToolsForRole(ctx);
       await this.syncLeadMcpBridge(ctx, owner, ownerGeneration);
       if (this.leaderSnapshot(ctx).isLead) {
-        await this.restoreLeaderGenerationFromLineage(ctx, owner, ownerGeneration);
+        await this.restoreLeaderState(ctx, owner, ownerGeneration, event.reason === "reload");
         if (!this.isCurrent(owner, ownerGeneration)) return;
-        if (event.reason === "reload") {
-          await this.restoreMissionOnReload(ctx, owner, ownerGeneration);
-          if (!this.isCurrent(owner, ownerGeneration)) return;
-        }
         await this.renderFooterStatus(ctx);
       }
       const recyclingLaunch = envelope?.contextRecycling ?? handoff?.contextRecycling;
@@ -956,21 +929,7 @@ export class SwarmController {
       if (this.isCurrent(owner, ownerGeneration)) {
         this.notify(ctx, `Pi Agent Swarm could not join the launch group: ${safeError(error)}`, "error");
         await this.leaveGroupInternal();
-        if (envelope && this.isCurrent(owner, ownerGeneration)) {
-          // The launch envelope failed before this child could join a group, so an
-          // idle session never emits agent_settled and ctx.shutdown() alone would
-          // leave the window behind. Queue an empty follow-up turn and abort it:
-          // the aborted run settles without a provider request and the settle
-          // boundary consumes the shutdown flag (matching the onMessage shutdown
-          // path). The isCurrent re-check prevents a session replacement race from
-          // shutting down the replacement session.
-          ctx.shutdown();
-          this.pi.sendMessage(
-            { customType: SWARM_MESSAGE_TYPE, content: "", display: false, details: {} },
-            { deliverAs: "followUp", triggerTurn: true },
-          );
-          ctx.abort();
-        }
+        if (envelope && this.isCurrent(owner, ownerGeneration)) this.forceIdleShutdown(ctx);
       }
     }
   }
@@ -1005,6 +964,11 @@ export class SwarmController {
         ...(peerName ? { name: peerName } : {}),
         ...(peerColor ? { color: peerColor } : {}),
         ...(this.parentSessionId ? { parentSessionId: this.parentSessionId } : {}),
+        profile: this.sessionProfile,
+        runtime: this.sessionRuntime,
+        ...(this.sessionRuntimeModel ? { runtimeModel: this.sessionRuntimeModel } : {}),
+        readableDirs: [...this.sessionReadableDirs],
+        pendingReviewTasks: [...this.pendingReviewTasks.entries()].map(([taskId, info]) => [taskId, { ...info }]),
         ...(this.recycling ? { contextRecycling: this.recycling.launch } : {}),
         expiresAt: this.deps.now() + RELOAD_HANDOFF_TTL_MS,
       });
@@ -1066,7 +1030,7 @@ export class SwarmController {
       mission: this.activeMission,
       role: "fanout",
       settings: launchSettings.missionCountdown,
-      busToolName: this.isExternalDirectLeadActive(ctx) ? "swarm_bus" : "session_bus",
+      busToolName: this.busToolName(ctx),
     });
     if (!missionGate.allowed) {
       throw new Error(missionGate.reason ?? "Mission countdown gate rejected fanout");
@@ -1074,10 +1038,7 @@ export class SwarmController {
     const resolvedBranches: FanoutBranchSpec[] = [];
     for (const branch of input.branches) {
       const role: WorkerRole = branch.role ?? "implementer";
-      const resolvedProfile = resolveWorkerProfile(branch.profile, role, {
-        ...(launchSettings.profilesDir ? { profilesDir: launchSettings.profilesDir } : {}),
-        ...(launchSettings.allowedProfiles ? { allowedProfiles: launchSettings.allowedProfiles } : {}),
-      });
+      const resolvedProfile = resolveWorkerProfile(branch.profile, role, this.profileLoadOptions(launchSettings));
       validateAndResolveModelRef(branch.model, ctx, this.externalRuntimes);
       const cwd = await this.resolveSpawnCwd(ctx, branch.cwd);
       resolvedBranches.push({
@@ -1085,13 +1046,9 @@ export class SwarmController {
         role,
         profile: resolvedProfile,
         cwd,
-        ...(branch.model ? { model: branch.model } : {}),
         task: branch.task,
-        ...(branch.name ? { name: branch.name } : {}),
-        ...(branch.color ? { color: branch.color } : {}),
-        ...(branch.contextFiles ? { contextFiles: branch.contextFiles } : {}),
-        ...(branch.readableDirs ? { readableDirs: branch.readableDirs } : {}),
         allowRequests: branch.allowRequests === true,
+        ...pickDefined(branch, ["model", "name", "color", "contextFiles", "readableDirs"]),
       });
     }
 
@@ -1100,45 +1057,33 @@ export class SwarmController {
       maxChildren: launchSettings.budget.maxChildren,
       isolation: launchSettings.isolation,
     });
+    const activeChildren = await this.countActiveChildren(launchSettings.budget.maxChildren, signal);
+    if (activeChildren + resolvedBranches.length > launchSettings.budget.maxChildren) {
+      throw new FanoutConcurrencyError(
+        "max_children_exceeded",
+        `fanout batch of ${resolvedBranches.length} plus ${activeChildren} active children exceeds maxChildren=${launchSettings.budget.maxChildren}`,
+      );
+    }
 
     const fanoutTaskId = this.deps.randomId("fanout");
     const joinSummary = await joinFanoutBranches<SpawnSessionResult>(
       resolvedBranches.map((branch) => ({
         branchId: branch.id,
         run: async (branchSignal) => {
-          const spawned = await this.spawn(
-            ctx,
-            {
-              role: branch.role,
-              profile: branch.profile.id,
-              ...(branch.model ? { model: branch.model } : {}),
-              cwd: branch.cwd,
-              task: branch.task,
-              ...(branch.name ? { name: branch.name } : {}),
-              ...(branch.color ? { color: branch.color } : {}),
-              ...(branch.contextFiles ? { contextFiles: branch.contextFiles } : {}),
-              ...(branch.readableDirs ? { readableDirs: branch.readableDirs } : {}),
-              allowRequests: branch.allowRequests,
-            },
-            branchSignal,
-          );
+          const { id: _branchId, profile, ...spawnInput } = branch;
+          const spawned = await this.spawn(ctx, { ...spawnInput, profile: profile.id }, branchSignal);
           return { sessionId: spawned.sessionId, value: spawned };
         },
       })),
       {
-        ...(input.deadlineMs !== undefined ? { deadlineMs: input.deadlineMs } : {}),
-        ...(input.allowPartial !== undefined ? { allowPartial: input.allowPartial } : {}),
+        ...pickDefined(input, ["deadlineMs", "allowPartial"]),
         signal: combineSignals(signal, this.controller.signal),
       },
     );
 
     this.recordLedger(ctx.cwd, {
       event: "join",
-      task_id: fanoutTaskId,
-      role: "lead",
-      profile: "default",
-      engine: this.sessionRuntime,
-      model: this.currentModelRef(ctx),
+      ...this.taskLedgerBase(fanoutTaskId, "lead", "default", this.sessionRuntime, this.currentModelRef(ctx)),
       expected: joinSummary.expected,
       received: joinSummary.received,
       timed_out: joinSummary.timedOut,
@@ -1190,7 +1135,7 @@ export class SwarmController {
         'swarm_activate with trigger="large_task" requires at least 2 distinct independent workstreams; handle single-stream tasks in SOLO mode.',
       );
     }
-    if (this.sessionRole === "lead" && this.leaderSnapshot(ctx).isLead) {
+    if (this.isActiveLead(ctx)) {
       return {
         activated: true,
         alreadyLead: true,
@@ -1263,8 +1208,19 @@ export class SwarmController {
     if (isWorkerRole(this.sessionRole)) {
       throw new Error(`Worker sessions (role="${this.sessionRole}") cannot activate swarm leadership.`);
     }
-    if (this.sessionRole === "lead" && this.leaderSnapshot(ctx).isLead) return;
+    if (this.isActiveLead(ctx)) return;
     await this.promoteToLeadInternal(ctx, { trigger: "user_requested", reason });
+  }
+
+  private appendLeaderActivation(trigger: string, reason: string, workstreams?: string[]): void {
+    this.pi.appendEntry?.(LEADER_ACTIVATION_ENTRY_TYPE, {
+      version: 1,
+      activated: true,
+      trigger,
+      reason,
+      ...(workstreams ? { workstreams } : {}),
+      activatedAt: this.deps.now(),
+    });
   }
 
   private async promoteToLeadInternal(
@@ -1279,14 +1235,7 @@ export class SwarmController {
       this.pi.setSessionName(nextName);
       this.membership?.transport.setName(nextName);
     }
-    this.pi.appendEntry?.(LEADER_ACTIVATION_ENTRY_TYPE, {
-      version: 1,
-      activated: true,
-      trigger: metadata.trigger,
-      reason: metadata.reason,
-      ...(metadata.workstreams ? { workstreams: metadata.workstreams } : {}),
-      activatedAt: this.deps.now(),
-    });
+    this.appendLeaderActivation(metadata.trigger, metadata.reason, metadata.workstreams);
     // Documented intentional prefix transition: purely additive unlock of swarm tools when
     // promoting SOLO -> LEADER. Subsequent ordinary turns keep the active tool list stable.
     this.noMissionAnchorDisclosed = false;
@@ -1337,12 +1286,15 @@ export class SwarmController {
     return envProfile && envProfile !== "default" ? envProfile : undefined;
   }
 
-  private loadCurrentProfileCatalog() {
-    const settings = this.settings.get().settings;
-    return loadProfileCatalog({
+  private profileLoadOptions(settings = this.settings.get().settings) {
+    return {
       ...(settings.profilesDir ? { profilesDir: settings.profilesDir } : {}),
       ...(settings.allowedProfiles ? { allowedProfiles: settings.allowedProfiles } : {}),
-    });
+    };
+  }
+
+  private loadCurrentProfileCatalog() {
+    return loadProfileCatalog(this.profileLoadOptions());
   }
 
   buildLeaderVerticalCapabilitiesHint(ctx: ExtensionContext): string | undefined {
@@ -1379,14 +1331,13 @@ export class SwarmController {
     const leaderAdvisory = await this.leaderRuntime.beforeAgentStart(event, ctx);
     const tailChunks: string[] = [];
     let primaryCustomType: string = LEADER_VERTICAL_CAPABILITIES_CUSTOM_TYPE;
-    if (this.sessionRole === "lead" && this.leaderSnapshot(ctx).isLead && !this.verticalCapabilitiesDisclosed) {
+    if (this.isActiveLead(ctx) && !this.verticalCapabilitiesDisclosed) {
       const verticalHint = this.buildLeaderVerticalCapabilitiesHint(ctx);
       this.verticalCapabilitiesDisclosed = true;
       if (verticalHint) tailChunks.push(verticalHint);
     }
     if (
-      this.sessionRole === "lead" &&
-      this.leaderSnapshot(ctx).isLead &&
+      this.isActiveLead(ctx) &&
       this.isMissionStartRequired() &&
       !isMissionLive(this.activeMission) &&
       !this.noMissionAnchorDisclosed
@@ -1429,13 +1380,14 @@ export class SwarmController {
   beforeToolCall(event: ToolCallEvent): ToolCallEventResult | undefined {
     const leaderBlock = this.leaderRuntime.beforeToolCall(event);
     if (leaderBlock) return leaderBlock;
+    const toolName = event.toolName.trim().toLowerCase();
     if (this.sessionRole === "lead") {
-      const orchestrationGuard = evaluateLeaderToolCallGuard(event.toolName, (event as { input?: unknown }).input);
+      const orchestrationGuard = evaluateLeaderToolCallGuard(toolName, (event as { input?: unknown }).input);
       if (orchestrationGuard) return orchestrationGuard;
     }
     if (
       this.sessionRole === "solo" &&
-      (event.toolName === "session_spawn" || event.toolName === "session_bus" || event.toolName === "leader_handoff")
+      (toolName === "session_spawn" || toolName === "session_bus" || toolName === "leader_handoff")
     ) {
       return {
         block: true,
@@ -1444,7 +1396,7 @@ export class SwarmController {
     }
     if (
       isWorkerRole(this.sessionRole) &&
-      (event.toolName === "swarm_activate" || event.toolName === "session_spawn" || event.toolName === "leader_handoff")
+      (toolName === "swarm_activate" || toolName === "session_spawn" || toolName === "leader_handoff")
     ) {
       return {
         block: true,
@@ -1452,12 +1404,14 @@ export class SwarmController {
       };
     }
     if (isReadOnlyRole(this.sessionRole)) {
-      const settings = this.settings.get().settings;
-      const excludedTools = resolveReadOnlyExcludedTools(this.sessionProfile, {
-        ...(settings.profilesDir ? { profilesDir: settings.profilesDir } : {}),
-        ...(settings.allowedProfiles ? { allowedProfiles: settings.allowedProfiles } : {}),
-      });
-      if (excludedTools.includes(event.toolName)) {
+      const excludedTools = resolveReadOnlyExcludedTools(this.sessionProfile, this.profileLoadOptions());
+      const excluded = new Set(excludedTools.map((name) => name.trim().toLowerCase()));
+      const writeDenied = excluded.has("edit") || excluded.has("write");
+      if (
+        excluded.has(toolName) ||
+        (writeDenied && WRITE_TOOL_ALIASES.has(toolName)) ||
+        (excluded.has("bash") && EXECUTE_TOOL_ALIASES.has(toolName))
+      ) {
         return {
           block: true,
           reason: `Tool "${event.toolName}" is disabled for read-only swarm role "${this.sessionRole}" (profile="${this.sessionProfile}").`,
@@ -1527,6 +1481,16 @@ export class SwarmController {
       models,
       summary: sections.join("\n"),
     };
+  }
+
+  private taskLedgerBase(
+    taskId: string,
+    role: SwarmLedgerRole,
+    profile: string,
+    engine: SwarmEngineKind,
+    model: string,
+  ): Pick<SwarmLedgerEventInput, "task_id" | "role" | "profile" | "engine" | "model"> {
+    return { task_id: taskId, role, profile, engine, model };
   }
 
   private recordLedger(projectRoot: string, event: SwarmLedgerEventInput): void {
@@ -1610,7 +1574,7 @@ export class SwarmController {
     if (input.budgetAction === "status") {
       const status = await this.leaderRuntime.getBudgetStatus(ctx);
       if (!this.isCurrent(ctx)) throw staleError();
-      const capLabel = status.maxGenerations === null ? "∞" : String(status.maxGenerations);
+      const capLabel = formatGenerationCap(status.maxGenerations === null ? null : status.maxGenerations - 1);
       const remainingLabel = status.remainingReplacements === null ? "unlimited" : String(status.remainingReplacements);
       return {
         ...status,
@@ -1621,21 +1585,21 @@ export class SwarmController {
     const expanded = await this.leaderRuntime.expandBudget(
       ctx,
       {
-        ...(input.addGenerations !== undefined ? { addGenerations: input.addGenerations } : {}),
-        ...(input.maxGenerations !== undefined ? { maxGenerations: input.maxGenerations } : {}),
-        ...(input.maxReplacements !== undefined ? { maxReplacements: input.maxReplacements } : {}),
-        ...(input.unlimited !== undefined ? { unlimited: input.unlimited } : {}),
-        ...(input.userAuthorizedUnlimited !== undefined
-          ? { userAuthorizedUnlimited: input.userAuthorizedUnlimited }
-          : {}),
-        ...(input.userAuthorization !== undefined ? { userAuthorization: input.userAuthorization } : {}),
+        ...pickDefined(input, [
+          "addGenerations",
+          "maxGenerations",
+          "maxReplacements",
+          "unlimited",
+          "userAuthorizedUnlimited",
+          "userAuthorization",
+        ]),
         reason: input.reason ?? "",
       },
       source,
     );
     if (!this.isCurrent(ctx)) throw staleError();
-    const prevCap = expanded.previousMaxReplacements === null ? "∞" : String(expanded.previousMaxReplacements + 1);
-    const nextCap = expanded.maxGenerations === null ? "∞" : String(expanded.maxGenerations);
+    const prevCap = formatGenerationCap(expanded.previousMaxReplacements);
+    const nextCap = formatGenerationCap(expanded.maxGenerations === null ? null : expanded.maxGenerations - 1);
     return {
       ...expanded,
       action: "expand",
@@ -1655,9 +1619,8 @@ export class SwarmController {
     this.leaderGenerationNumber = update.generation;
     this.leaderMaxGenerations = update.maxReplacements === null ? null : update.maxReplacements + 1;
     this.renderFooterStatus(ctx);
-    const prevCap =
-      update.record.previousMaxReplacements === null ? "∞" : String(update.record.previousMaxReplacements + 1);
-    const nextCap = update.maxReplacements === null ? "∞" : String(update.maxReplacements + 1);
+    const prevCap = formatGenerationCap(update.record.previousMaxReplacements);
+    const nextCap = formatGenerationCap(update.maxReplacements);
     this.notify(
       ctx,
       `Leader generation budget expanded: G${update.generation}/${prevCap} → G${update.generation}/${nextCap} (${update.record.source})`,
@@ -1665,11 +1628,13 @@ export class SwarmController {
     );
     this.recordLedger(ctx.cwd, {
       event: "leader_budget_expanded",
-      task_id: `lead:${ctx.sessionManager.getSessionId()}`,
-      role: "lead",
-      profile: this.sessionProfile,
-      engine: this.sessionRuntime,
-      model: this.currentModelRef(ctx),
+      ...this.taskLedgerBase(
+        `lead:${ctx.sessionManager.getSessionId()}`,
+        "lead",
+        this.sessionProfile,
+        this.sessionRuntime,
+        this.currentModelRef(ctx),
+      ),
       generation: update.generation,
       source: update.record.source,
       previous_max_replacements: update.record.previousMaxReplacements,
@@ -1774,11 +1739,13 @@ export class SwarmController {
       this.syncExternalDirectPolicy(ctx);
       this.recordLedger(ctx.cwd, {
         event: "mission_started",
-        task_id: record.missionId,
-        role: "lead",
-        profile: this.sessionProfile,
-        engine: this.isExternalDirectLeadActive(ctx) ? "agy" : this.sessionRuntime,
-        model: this.currentModelRef(ctx),
+        ...this.taskLedgerBase(
+          record.missionId,
+          "lead",
+          this.sessionProfile,
+          this.isExternalDirectLeadActive(ctx) ? "agy" : this.sessionRuntime,
+          this.currentModelRef(ctx),
+        ),
         estimated_minutes: record.estimatedMinutes,
         requested_minutes: record.requestedMinutes,
         clamped: record.clamped,
@@ -1834,11 +1801,8 @@ export class SwarmController {
       // surface any unreviewed implementer tasks transparently inside residuals.
       if (this.pendingReviewTasks.size > 0) {
         for (const [taskId, info] of this.pendingReviewTasks) {
-          const note = info.recommendedReviewerProfile
-            ? `Unreviewed ${info.implementerProfile} task "${taskId}" (${info.implementerName}) — final-draft QC via role="reviewer", profile="${info.recommendedReviewerProfile}" not yet passed`
-            : `Unreviewed implementer task "${taskId}" (${info.implementerName})`;
           if (!mergedResiduals.some((r) => r.includes(taskId))) {
-            mergedResiduals.push(note);
+            mergedResiduals.push(formatUnreviewedResidual(taskId, info));
           }
         }
       }
@@ -1880,26 +1844,14 @@ export class SwarmController {
     if (!isMissionLive(existing)) return;
     if (existing.leaderSessionId === ctx.sessionManager.getSessionId()) return;
     const now = this.deps.now();
-    const closed: SwarmMissionRecord = {
+    const closed: ClosedMissionRecord = {
       ...existing,
       state: "closed_by_handoff",
       outcome: "handoff",
       completedAt: now,
       summary: "Previous leader generation ended; successor leader will re-evaluate from handoff.",
     };
-    await archiveMission(ctx.cwd, closed).catch(() => undefined);
-    this.recordLedger(ctx.cwd, {
-      event: "mission_completed",
-      task_id: closed.missionId,
-      role: "lead",
-      profile: this.sessionProfile,
-      engine: this.sessionRuntime,
-      model: this.currentModelRef(ctx),
-      outcome: "handoff",
-      final_state: "closed_by_handoff",
-      elapsed_ms: Math.max(0, now - closed.startedAt),
-      residual_count: closed.residuals?.length ?? 0,
-    });
+    await this.archiveMissionOutcome(ctx, closed, this.sessionRuntime);
   }
 
   private async closeActiveMission(
@@ -1910,19 +1862,26 @@ export class SwarmController {
     residuals: string[],
   ): Promise<SwarmMissionRecord | undefined> {
     const current = this.activeMission;
+    if (!current) {
+      this.stopMissionTimers();
+      this.noMissionAnchorDisclosed = false;
+      await this.renderFooterStatus(ctx);
+      return undefined;
+    }
+    const archived: ClosedMissionRecord = {
+      ...current,
+      state: finalState,
+      outcome,
+      completedAt: this.deps.now(),
+      summary,
+      ...(residuals.length > 0 ? { residuals } : {}),
+    };
+    await this.archiveMissionOutcome(ctx, archived);
     this.stopMissionTimers();
     this.activeMission = undefined;
     this.noMissionAnchorDisclosed = false;
     this.syncExternalDirectPolicy(ctx);
-    await this.renderFooterStatus(ctx);
-    if (!current) return undefined;
-    if (this.isExternalDirectLeadActive(ctx) && this.activeDirectRuntime) {
-      this.externalRuntime.clearDirectQueue({
-        runtimeId: this.activeDirectRuntime.runtimeId,
-        sessionId: ctx.sessionManager.getSessionId(),
-        replaceTag: `mission-timeout:${current.missionId}`,
-      });
-    }
+    this.clearDirectQueue(ctx, `mission-timeout:${current.missionId}`);
     const wasTimedOut =
       current.state === "converging" || current.state === "final_wrap_up" || current.convergingAt !== undefined;
     if (finalState === "auto_completed" || (finalState === "completed" && wasTimedOut)) {
@@ -1930,29 +1889,24 @@ export class SwarmController {
     } else if (finalState === "closed_by_handoff") {
       this.postTimeoutHandoffRequired = false;
     }
-    const now = this.deps.now();
-    const archived: SwarmMissionRecord = {
-      ...current,
-      state: finalState,
-      outcome,
-      completedAt: now,
-      summary,
-      ...(residuals.length > 0 ? { residuals } : {}),
-    };
-    await archiveMission(ctx.cwd, archived).catch(() => undefined);
+    await this.renderFooterStatus(ctx);
+    return archived;
+  }
+
+  private async archiveMissionOutcome(
+    ctx: ExtensionContext,
+    record: ClosedMissionRecord,
+    engine = this.isExternalDirectLeadActive(ctx) ? "agy" : this.sessionRuntime,
+  ): Promise<void> {
+    await archiveMission(ctx.cwd, record);
     this.recordLedger(ctx.cwd, {
       event: "mission_completed",
-      task_id: archived.missionId,
-      role: "lead",
-      profile: this.sessionProfile,
-      engine: this.isExternalDirectLeadActive(ctx) ? "agy" : this.sessionRuntime,
-      model: this.currentModelRef(ctx),
-      outcome,
-      final_state: finalState,
-      elapsed_ms: Math.max(0, now - archived.startedAt),
-      residual_count: residuals.length,
+      ...this.taskLedgerBase(record.missionId, "lead", this.sessionProfile, engine, this.currentModelRef(ctx)),
+      outcome: record.outcome,
+      final_state: record.state,
+      elapsed_ms: Math.max(0, (record.completedAt ?? this.deps.now()) - record.startedAt),
+      residual_count: record.residuals?.length ?? 0,
     });
-    return archived;
   }
 
   private armMissionTimers(ctx: ExtensionContext, record: SwarmMissionRecord): void {
@@ -1961,33 +1915,33 @@ export class SwarmController {
     const ownerGeneration = this.generation;
     const settings = this.settings.get().settings.missionCountdown;
     const now = this.deps.now();
-
+    let timerPlan: { delayMs: number; run: () => Promise<void> } | undefined;
     if (record.state === "active") {
-      const delayMs = Math.max(0, record.deadlineAt - now);
-      this.missionTimer = setTimeout(() => {
-        void this.handleMissionTimeout(ctx, owner, ownerGeneration, "converging");
-      }, delayMs);
-      this.missionTimer.unref?.();
+      timerPlan = {
+        delayMs: Math.max(0, record.deadlineAt - now),
+        run: () => this.handleMissionTimeout(ctx, owner, ownerGeneration, "converging"),
+      };
     } else if (record.state === "converging") {
-      const targetAt = (record.convergingAt ?? record.deadlineAt) + settings.wrapUpGraceMs;
-      const delayMs = Math.max(0, targetAt - now);
-      this.missionTimer = setTimeout(() => {
-        void this.handleMissionTimeout(ctx, owner, ownerGeneration, "final_wrap_up");
-      }, delayMs);
-      this.missionTimer.unref?.();
+      timerPlan = {
+        delayMs: Math.max(0, (record.convergingAt ?? record.deadlineAt) + settings.wrapUpGraceMs - now),
+        run: () => this.handleMissionTimeout(ctx, owner, ownerGeneration, "final_wrap_up"),
+      };
     } else if (record.state === "final_wrap_up") {
       const autoCloseMs = Math.max(
         MIN_FINAL_WRAP_UP_MS,
         Math.round(settings.wrapUpGraceMs * FINAL_WRAP_UP_AUTO_CLOSE_FACTOR),
       );
-      const targetAt = (record.finalWrapUpAt ?? now) + autoCloseMs;
-      const delayMs = Math.max(0, targetAt - now);
+      timerPlan = {
+        delayMs: Math.max(0, (record.finalWrapUpAt ?? now) + autoCloseMs - now),
+        run: () => this.handleMissionAutoClose(ctx, owner, ownerGeneration),
+      };
+    }
+    if (timerPlan) {
       this.missionTimer = setTimeout(() => {
-        void this.handleMissionAutoClose(ctx, owner, ownerGeneration);
-      }, delayMs);
+        void timerPlan.run();
+      }, timerPlan.delayMs);
       this.missionTimer.unref?.();
     }
-
     this.scheduleNextMissionTick(ctx, owner, ownerGeneration);
   }
 
@@ -2033,44 +1987,41 @@ export class SwarmController {
     if (!this.isCurrent(owner, ownerGeneration) || this.activeMission?.missionId !== updated.missionId) return;
 
     const isExternal = this.isExternalDirectLeadActive(ctx);
-    const busToolName = isExternal ? "swarm_bus" : "session_bus";
     const injection = formatMissionTimeoutInjection({
       mission: updated,
       stage,
       now,
       inFlightWorkerCount: this.pendingKickoffIds.size,
-      busToolName,
+      busToolName: this.busToolName(ctx),
     });
 
     this.recordLedger(ctx.cwd, {
       event: "mission_timeout",
-      task_id: updated.missionId,
-      role: "lead",
-      profile: this.sessionProfile,
-      engine: isExternal ? "agy" : this.sessionRuntime,
-      model: this.currentModelRef(ctx),
+      ...this.taskLedgerBase(
+        updated.missionId,
+        "lead",
+        this.sessionProfile,
+        isExternal ? "agy" : this.sessionRuntime,
+        this.currentModelRef(ctx),
+      ),
       stage,
       elapsed_ms: Math.max(0, now - updated.startedAt),
       in_flight_workers: this.pendingKickoffIds.size,
     });
 
     if (isExternal && this.activeDirectRuntime) {
-      this.pi.sendMessage(
-        { customType: MISSION_CUSTOM_TYPE, content: injection, display: true },
-        { deliverAs: "followUp", triggerTurn: false },
-      );
-      this.externalRuntime.deliverToDirect({
-        runtimeId: this.activeDirectRuntime.runtimeId,
-        sessionId: ctx.sessionManager.getSessionId(),
+      this.postFollowUp(injection, { customType: MISSION_CUSTOM_TYPE, display: true, triggerTurn: false });
+      this.deliverDirect(ctx, {
         prompt: injection,
         source: "leader_advisory",
         replaceTag: `mission-timeout:${updated.missionId}`,
       });
     } else {
-      this.pi.sendMessage(
-        { customType: MISSION_CUSTOM_TYPE, content: injection, display: true },
-        { deliverAs: "followUp", triggerTurn: !this.leaderRuntime.shouldDeferFollowUp() },
-      );
+      this.postFollowUp(injection, {
+        customType: MISSION_CUSTOM_TYPE,
+        display: true,
+        triggerTurn: !this.leaderRuntime.shouldDeferFollowUp(),
+      });
     }
 
     this.armMissionTimers(ctx, updated);
@@ -2083,14 +2034,8 @@ export class SwarmController {
     if (current?.state !== "final_wrap_up") return;
     const residuals = [
       `Mission "${current.missionId}" autonomously auto-closed after exceeding its ${current.estimatedMinutes}m estimate and wrap-up window without an explicit complete call.`,
+      ...[...this.pendingReviewTasks.entries()].map(([taskId, info]) => formatUnreviewedResidual(taskId, info)),
     ];
-    for (const [taskId, info] of this.pendingReviewTasks) {
-      residuals.push(
-        info.recommendedReviewerProfile
-          ? `Unreviewed ${info.implementerProfile} task "${taskId}" (${info.implementerName}) — final-draft QC via role="reviewer", profile="${info.recommendedReviewerProfile}" not yet passed`
-          : `Unreviewed implementer task "${taskId}" (${info.implementerName})`,
-      );
-    }
     await this.closeActiveMission(
       ctx,
       "auto_completed",
@@ -2128,7 +2073,6 @@ export class SwarmController {
     const columns = this.deps.terminalColumns?.() ?? DEFAULT_TERMINAL_COLUMNS;
     let occupied = 0;
     if (this.lastRosterBadgeWidth > 0) occupied += this.lastRosterBadgeWidth + 1;
-    if (this.lastLeaderGenWidth > 0) occupied += this.lastLeaderGenWidth + 1;
     if (this.lastTransientStatusWidth > 0) occupied += this.lastTransientStatusWidth + 1;
     return Math.max(0, columns - occupied);
   }
@@ -2180,11 +2124,7 @@ export class SwarmController {
       wrapUpGraceMs: settings.wrapUpGraceMs,
       ...(leaderGeneration ? { leaderGeneration } : {}),
     });
-    try {
-      ctx.ui.setStatus(MISSION_STATUS_KEY, badge);
-    } catch {
-      // Best-effort status update.
-    }
+    this.writeStatus(ctx, MISSION_STATUS_KEY, badge);
   }
 
   private activateSwarmToolsForRole(ctx: ExtensionContext): void {
@@ -2223,9 +2163,96 @@ export class SwarmController {
     return { action: outcome.action };
   }
 
+  private isActiveLead(ctx: ExtensionContext): boolean {
+    return this.sessionRole === "lead" && this.leaderSnapshot(ctx).isLead;
+  }
+
+  private busToolName(ctx: ExtensionContext): "swarm_bus" | "session_bus" {
+    return this.isExternalDirectLeadActive(ctx) ? "swarm_bus" : "session_bus";
+  }
+
   private isExternalDirectLeadActive(ctx: ExtensionContext | undefined): boolean {
     if (!ctx || !this.activeDirectRuntime?.active) return false;
-    return this.sessionRole === "lead" && this.leaderSnapshot(ctx).isLead;
+    return this.isActiveLead(ctx);
+  }
+
+  private deliverDirect(
+    ctx: ExtensionContext,
+    payload: Omit<Parameters<ExternalRuntimeHost["deliverToDirect"]>[0], "runtimeId" | "sessionId">,
+  ): boolean {
+    if (!this.isExternalDirectLeadActive(ctx) || !this.activeDirectRuntime) return false;
+    this.externalRuntime.deliverToDirect({
+      runtimeId: this.activeDirectRuntime.runtimeId,
+      sessionId: ctx.sessionManager.getSessionId(),
+      ...payload,
+    });
+    return true;
+  }
+
+  private clearDirectQueue(ctx: ExtensionContext, replaceTag?: string): void {
+    if (!this.isExternalDirectLeadActive(ctx) || !this.activeDirectRuntime) return;
+    this.externalRuntime.clearDirectQueue({
+      runtimeId: this.activeDirectRuntime.runtimeId,
+      sessionId: ctx.sessionManager.getSessionId(),
+      ...(replaceTag ? { replaceTag } : {}),
+    });
+  }
+
+  private postFollowUp(
+    content: string,
+    options: {
+      customType?: string;
+      display?: boolean;
+      details?: SwarmMessageDetails | Record<string, never>;
+      triggerTurn?: boolean;
+    } = {},
+  ): void {
+    this.pi.sendMessage(
+      {
+        customType: options.customType ?? SWARM_MESSAGE_TYPE,
+        content,
+        display: options.display ?? false,
+        ...(options.details !== undefined ? { details: options.details } : {}),
+      },
+      { deliverAs: "followUp", triggerTurn: options.triggerTurn ?? false },
+    );
+  }
+
+  private forceIdleShutdown(ctx: ExtensionContext, details: SwarmMessageDetails | Record<string, never> = {}): void {
+    ctx.shutdown();
+    this.postFollowUp("", { details, triggerTurn: true });
+    ctx.abort();
+  }
+
+  private async restoreLeaderState(
+    ctx: ExtensionContext,
+    owner: object,
+    ownerGeneration: number,
+    isReload: boolean,
+  ): Promise<void> {
+    await this.restoreLeaderGenerationFromLineage(ctx, owner, ownerGeneration);
+    if (isReload && this.isCurrent(owner, ownerGeneration)) {
+      await this.restoreMissionOnReload(ctx, owner, ownerGeneration);
+    }
+  }
+
+  private async runRecoverable(
+    ctx: ExtensionContext,
+    label: string,
+    action: () => void | Promise<void>,
+    committed = false,
+  ): Promise<boolean> {
+    if (!this.isCurrent(ctx)) return false;
+    try {
+      await action();
+      return this.isCurrent(ctx);
+    } catch (error) {
+      if (this.isCurrent(ctx)) {
+        const suffix = committed ? "; the committed leader remains online, retry this recovery step" : "";
+        this.notify(ctx, `${label}${suffix}: ${safeError(error)}`, "warning");
+      }
+      return false;
+    }
   }
 
   private effectiveReviewPolicy(projectRoot: string) {
@@ -2301,13 +2328,7 @@ export class SwarmController {
           ? entry.policy.maxReplacements + 1
           : undefined;
     this.postTimeoutHandoffRequired = false;
-    this.pi.appendEntry?.(LEADER_ACTIVATION_ENTRY_TYPE, {
-      version: 1,
-      activated: true,
-      trigger: "leader_handoff",
-      reason: `Continued leadership from generation ${entry.generation}`,
-      activatedAt: this.deps.now(),
-    });
+    this.appendLeaderActivation("leader_handoff", `Continued leadership from generation ${entry.generation}`);
     const prevShort = entry.previousSessionId.slice(0, 8);
     const nextShort = sessionId.slice(0, 8);
     const extSuffix = entry.externalRuntime ? ` [${entry.externalRuntime.runtimeId} fresh session]` : "";
@@ -2316,22 +2337,8 @@ export class SwarmController {
       `Leader handoff applied: G${entry.generation} (${prevShort}) → G${entry.generation + 1} (${nextShort})${extSuffix}`,
       "info",
     );
-    const recover = async (label: string, action: () => void | Promise<void>): Promise<boolean> => {
-      if (!this.isCurrent(ctx)) return false;
-      try {
-        await action();
-        return this.isCurrent(ctx);
-      } catch (error) {
-        if (this.isCurrent(ctx)) {
-          this.notify(
-            ctx,
-            `${label}; the committed leader remains online, retry this recovery step: ${safeError(error)}`,
-            "warning",
-          );
-        }
-        return false;
-      }
-    };
+    const recover = (label: string, action: () => void | Promise<void>) =>
+      this.runRecoverable(ctx, label, action, true);
     await recover("Could not restore the successor session name", () => {
       if (entry.name) this.pi.setSessionName(entry.name);
     });
@@ -2388,33 +2395,20 @@ export class SwarmController {
     if (!this.isCurrent(ctx)) return;
     const self = this.membership?.transport.peerDescription;
     if (self) {
-      try {
-        await this.broadcastLeadChange(self);
-      } catch (error) {
-        if (this.isCurrent(ctx)) {
-          this.notify(ctx, `Could not broadcast the committed leader change: ${safeError(error)}`, "warning");
-        }
-      }
+      await this.runRecoverable(ctx, "Could not broadcast the committed leader change", () =>
+        this.broadcastLeadChange(self),
+      );
     }
     // Recovery starts workers, so it runs only after the successor restored its model and thinking
     // level; the gate runs it here instead of during the successor's session_start.
-    try {
-      await this.recoverProjectHandoffs(ctx);
-    } catch (error) {
-      if (this.isCurrent(ctx)) {
-        this.notify(ctx, `Could not recover project handoffs: ${safeError(error)}`, "warning");
-      }
-    }
+    await this.runRecoverable(ctx, "Could not recover project handoffs", () => this.recoverProjectHandoffs(ctx));
   }
 
   private completeLeaderRestore(ctx: ExtensionContext): void {
     if (!this.pendingRestoredKickoff || !this.isCurrent(ctx)) return;
     this.pendingRestoredKickoff = false;
     try {
-      this.pi.sendMessage(
-        { customType: SWARM_MESSAGE_TYPE, content: "Restored worker kickoff replies are complete.", display: false },
-        { deliverAs: "followUp", triggerTurn: false },
-      );
+      this.postFollowUp("Restored worker kickoff replies are complete.");
     } catch (error) {
       this.pendingRestoredKickoff = true;
       this.notify(ctx, `Could not trigger the restored worker kickoff: ${safeError(error)}`, "warning");
@@ -2447,15 +2441,7 @@ export class SwarmController {
     } catch (error) {
       this.notify(ctx, `Could not parse the saved leader recovery invite: ${safeError(error)}`, "warning");
     }
-    const attempt = async (label: string, action: () => void | Promise<void>): Promise<void> => {
-      if (!this.isCurrent(ctx)) return;
-      try {
-        await action();
-        if (!this.isCurrent(ctx)) return;
-      } catch (error) {
-        if (this.isCurrent(ctx)) this.notify(ctx, `${label}: ${safeError(error)}`, "warning");
-      }
-    };
+    const attempt = (label: string, action: () => void | Promise<void>) => this.runRecoverable(ctx, label, action);
     await attempt("Could not clean up the pre-commit successor group", () => this.leaveGroupInternal());
     if (!this.isCurrent(ctx)) return;
     this.defaultLead = false;
@@ -2479,20 +2465,22 @@ export class SwarmController {
           await rm(join(directory, "lead.json"), { force: true });
         }
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        if (!isMissingError(error)) throw error;
       }
     });
   }
 
-  private async validateWorkerOwnership(ctx: ExtensionContext, previousSessionId: string): Promise<void> {
-    const directory = resolve(ctx.cwd, ".pi", "agent-swarm", "lineages");
-    let entries: Dirent[];
+  private async readLineageDirectory(ctx: ExtensionContext): Promise<Dirent[]> {
     try {
-      entries = await readdir(directory, { withFileTypes: true });
+      return await readdir(resolve(ctx.cwd, ".pi", "agent-swarm", "lineages"), { withFileTypes: true });
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      if (isMissingError(error)) return [];
       throw error;
     }
+  }
+
+  private async validateWorkerOwnership(ctx: ExtensionContext, previousSessionId: string): Promise<void> {
+    const entries = await this.readLineageDirectory(ctx);
     let damaged = 0;
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
@@ -2518,14 +2506,7 @@ export class SwarmController {
     previousSessionId: string,
     nextSessionId = ctx.sessionManager.getSessionId(),
   ): Promise<void> {
-    const directory = resolve(ctx.cwd, ".pi", "agent-swarm", "lineages");
-    let entries: Dirent[];
-    try {
-      entries = await readdir(directory, { withFileTypes: true });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-      throw error;
-    }
+    const entries = await this.readLineageDirectory(ctx);
     let failures = 0;
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
@@ -2609,11 +2590,11 @@ export class SwarmController {
       }
       await this.startGroupOwned(group, invite, acceptsRequests, ctx, combineSignals(signal, this.controller.signal));
       this.defaultLead = false;
-      if (this.sessionRole === "solo") {
+      if (this.sessionRole === "solo" || this.sessionRole === "lead") {
         this.sessionRole = "implementer";
         this.activateSwarmToolsForRole(ctx);
-        await this.leadMcpBridge.stop().catch(() => undefined);
       }
+      await this.leadMcpBridge.stop().catch(() => undefined);
       return this.snapshot(signal);
     });
   }
@@ -2806,10 +2787,7 @@ export class SwarmController {
       "Do not include invites, capabilities, credentials, environment dumps, or a raw transcript.",
       "The exact nextAction must allow a fresh worker to continue without repeating completed work.",
     ].join("\n");
-    this.pi.sendMessage(
-      { customType: SWARM_MESSAGE_TYPE, content, display: false, details: {} },
-      { deliverAs: "followUp", triggerTurn: true },
-    );
+    this.postFollowUp(content, { details: {}, triggerTurn: true });
   }
 
   async publishHandoff(
@@ -2851,22 +2829,15 @@ export class SwarmController {
     if (this.recycling !== recycling || !this.isCurrent(ctx) || this.membership !== membership) throw staleError();
     const handoffPath = published.handoffPath;
     const self = membership.transport.peerDescription;
-    const issuedAt = this.deps.now();
     try {
       const acknowledgement = await membership.transport.send(
         published.leaderSessionId,
-        {
-          id: this.deps.randomId("msg"),
-          fromSessionId: self.sessionId,
-          ...(self.name ? { fromName: self.name } : {}),
-          fromCwd: self.cwd,
+        this.createMessage(self, {
           toSessionId: published.leaderSessionId,
           mode: "notify",
           kind: "handoff",
           text: handoffPath,
-          issuedAt,
-          expiresAt: issuedAt + DEFAULT_MESSAGE_TTL_MS,
-        },
+        }),
         combineSignals(signal, this.controller.signal),
       );
       if (!acknowledgement.accepted) {
@@ -2901,11 +2872,13 @@ export class SwarmController {
     recycling.handoff = handoff;
     this.recordLedger(recycling.projectRoot, {
       event: "handoff_published",
-      task_id: recycling.launch.lineageId,
-      role: isWorkerRole(this.sessionRole) ? this.sessionRole : "lead",
-      profile: this.sessionProfile,
-      engine: this.sessionRuntime,
-      model: this.currentModelRef(ctx),
+      ...this.taskLedgerBase(
+        recycling.launch.lineageId,
+        isWorkerRole(this.sessionRole) ? this.sessionRole : "lead",
+        this.sessionProfile,
+        this.sessionRuntime,
+        this.currentModelRef(ctx),
+      ),
       generation: recycling.launch.generation,
       lineage_id: recycling.launch.lineageId,
     });
@@ -3006,19 +2979,12 @@ export class SwarmController {
         ? lead
         : undefined;
     };
-    const issuedAt = this.deps.now();
-    const message: SwarmMessage = {
-      id: this.deps.randomId("msg"),
-      fromSessionId: self.sessionId,
-      ...(self.name ? { fromName: self.name } : {}),
-      fromCwd: self.cwd,
+    const message = this.createMessage(self, {
       toSessionId: options.targetSessionId,
       mode: options.mode,
       text: `${metricPrefix}${options.text}`,
-      issuedAt,
-      expiresAt: issuedAt + DEFAULT_MESSAGE_TTL_MS,
       ...(options.replyTo ? { replyTo: options.replyTo } : {}),
-    };
+    });
     const owner = ctx.sessionManager;
     const ownerGeneration = this.generation;
     const operationSignal = combineSignals(signal, this.controller.signal);
@@ -3081,11 +3047,7 @@ export class SwarmController {
       if (options.mode === "reply") {
         this.recordLedger(ctx.cwd, {
           event: "reply",
-          task_id: taskId,
-          role: this.defaultLead ? "lead" : "implementer",
-          profile: "default",
-          engine: "pi",
-          model,
+          ...this.taskLedgerBase(taskId, this.defaultLead ? "lead" : "implementer", "default", "pi", model),
           chars: options.text.length,
           mode: "reply",
         });
@@ -3093,11 +3055,7 @@ export class SwarmController {
           const ctxUsage = ctx.getContextUsage();
           this.recordLedger(ctx.cwd, {
             event: "run_completed",
-            task_id: taskId,
-            role: this.defaultLead ? "lead" : "implementer",
-            profile: "default",
-            engine: "pi",
-            model,
+            ...this.taskLedgerBase(taskId, this.defaultLead ? "lead" : "implementer", "default", "pi", model),
             tokens: ctxUsage?.tokens ?? null,
             wallclock_ms: 0,
             cost_usd: null,
@@ -3111,17 +3069,36 @@ export class SwarmController {
         const targetRecord = this.childRecords.get(options.targetSessionId);
         this.recordLedger(ctx.cwd, {
           event: "task_sent",
-          task_id: targetRecord?.taskId ?? message.id,
-          role: targetRecord?.role ?? "implementer",
-          profile: targetRecord?.profile ?? "default",
-          engine: targetRecord?.engine ?? "pi",
-          model: targetRecord?.model ?? model,
+          ...this.taskLedgerBase(
+            targetRecord?.taskId ?? message.id,
+            targetRecord?.role ?? "implementer",
+            targetRecord?.profile ?? "default",
+            targetRecord?.engine ?? "pi",
+            targetRecord?.model ?? model,
+          ),
           chars: options.text.length,
           mode: options.mode,
         });
       }
     }
     return { message, acknowledgement };
+  }
+
+  private createMessage(
+    self: SwarmPeerDescription,
+    draft: Pick<SwarmMessage, "toSessionId" | "mode" | "text"> &
+      Partial<Pick<SwarmMessage, "replyTo" | "kind" | "launchId">>,
+  ): SwarmMessage {
+    const issuedAt = this.deps.now();
+    return {
+      id: this.deps.randomId("msg"),
+      fromSessionId: self.sessionId,
+      ...(self.name ? { fromName: self.name } : {}),
+      fromCwd: self.cwd,
+      ...draft,
+      issuedAt,
+      expiresAt: issuedAt + DEFAULT_MESSAGE_TTL_MS,
+    };
   }
 
   /** Send a control-plane shutdown request asking the target peer to exit gracefully. */
@@ -3135,19 +3112,12 @@ export class SwarmController {
     if (!membership) throw new Error("Pi Agent Swarm is not connected");
     membership.rollbackLaunch = undefined;
     const self = membership.transport.peerDescription;
-    const issuedAt = this.deps.now();
-    const message: SwarmMessage = {
-      id: this.deps.randomId("msg"),
-      fromSessionId: self.sessionId,
-      ...(self.name ? { fromName: self.name } : {}),
-      fromCwd: self.cwd,
+    const message = this.createMessage(self, {
       toSessionId: targetSessionId,
       mode: "notify",
       text: "shutdown request",
       kind: "shutdown",
-      issuedAt,
-      expiresAt: issuedAt + DEFAULT_MESSAGE_TTL_MS,
-    };
+    });
     const owner = ctx.sessionManager;
     const ownerGeneration = this.generation;
     const operationSignal = combineSignals(signal, this.controller.signal);
@@ -3158,6 +3128,9 @@ export class SwarmController {
     if (acknowledgement.accepted) {
       this.clearPendingKickoffsForSession(targetSessionId);
       const childMeta = this.childRecords.get(targetSessionId);
+      if (childMeta) {
+        childMeta.terminated = true;
+      }
       if (childMeta?.leases?.length) {
         await this.resourceLeases.releaseMany(childMeta.leases).catch(() => undefined);
         childMeta.leases = [];
@@ -3197,6 +3170,14 @@ export class SwarmController {
     await this.settings.flush();
     if (!this.isCurrent(owner, ownerGeneration)) throw staleError();
     const launchSettings = this.settings.get().settings;
+    const activeChildren = await this.countActiveChildren(launchSettings.budget.maxChildren, operationSignal);
+    if (!this.isCurrent(owner, ownerGeneration)) throw staleError();
+    if (activeChildren >= launchSettings.budget.maxChildren) {
+      throw new FanoutConcurrencyError(
+        "max_children_exceeded",
+        `cannot spawn child: ${activeChildren} active children already reach maxChildren=${launchSettings.budget.maxChildren}`,
+      );
+    }
     const isWorkerReplacement = input.recyclingLaunch !== undefined && input.recyclingLaunch.generation > 1;
     if (!isWorkerReplacement && this.leaderSnapshot(ctx).isLead) {
       const requestedRole: WorkerRole = input.role ?? "implementer";
@@ -3204,7 +3185,7 @@ export class SwarmController {
         mission: this.activeMission,
         role: requestedRole,
         settings: launchSettings.missionCountdown,
-        busToolName: this.isExternalDirectLeadActive(ctx) ? "swarm_bus" : "session_bus",
+        busToolName: this.busToolName(ctx),
       });
       if (!missionGate.allowed) {
         throw new Error(missionGate.reason ?? "Mission countdown gate rejected spawn");
@@ -3224,14 +3205,15 @@ export class SwarmController {
     const windowLabel = "window";
     const launchLayoutLine = "External terminal window (the window manager places it)";
     const role: WorkerRole = input.role ?? "implementer";
-    const resolvedProfile: ResolvedWorkerProfile = resolveWorkerProfile(input.profile, role, {
-      ...(launchSettings.profilesDir ? { profilesDir: launchSettings.profilesDir } : {}),
-      ...(launchSettings.allowedProfiles ? { allowedProfiles: launchSettings.allowedProfiles } : {}),
-    });
+    const resolvedProfile: ResolvedWorkerProfile = resolveWorkerProfile(
+      input.profile,
+      role,
+      this.profileLoadOptions(launchSettings),
+    );
     const cwd = await this.resolveSpawnCwd(ctx, input.cwd);
     if (!this.isCurrent(owner, ownerGeneration)) throw staleError();
-    const validatedContextFiles = await this.validateContextFiles(cwd, input.contextFiles);
-    const validatedReadableDirs = await this.validateReadableDirs(cwd, input.readableDirs);
+    const validatedContextFiles = await this.validateCanonicalPaths(cwd, input.contextFiles, "contextFiles");
+    const validatedReadableDirs = await this.validateCanonicalPaths(cwd, input.readableDirs, "readableDirs");
     if (!this.isCurrent(owner, ownerGeneration)) throw staleError();
     const rawTask = normalizeOptionalText(input.task, "task", MAX_MESSAGE_BYTES);
     const task = rawTask
@@ -3276,14 +3258,11 @@ export class SwarmController {
           ? `${childModel.provider}/${childModel.id}`
           : "unknown";
     const taskId = recyclingLaunch?.lineageId ?? launchId;
+    const ledgerBase = this.taskLedgerBase(taskId, role, resolvedProfile.id, childEngine, childModelLabel);
     this.budgetTracker.startTask(taskId, resolvedProfile.budgetTier);
     this.recordLedger(ctx.cwd, {
       event: "spawn_requested",
-      task_id: taskId,
-      role,
-      profile: resolvedProfile.id,
-      engine: childEngine,
-      model: childModelLabel,
+      ...ledgerBase,
       direction,
       allowRequests: input.allowRequests === true,
       contextRecycling: Boolean(recyclingLaunch),
@@ -3327,11 +3306,7 @@ export class SwarmController {
       if (launchSettings.confirmSessionLaunch && !input.recyclingLaunch) {
         this.recordLedger(ctx.cwd, {
           event: "approval_requested",
-          task_id: taskId,
-          role,
-          profile: resolvedProfile.id,
-          engine: childEngine,
-          model: childModelLabel,
+          ...ledgerBase,
           action: "session_spawn",
           irreversible: false,
         });
@@ -3365,11 +3340,7 @@ export class SwarmController {
         });
         this.recordLedger(ctx.cwd, {
           event: "approval_received",
-          task_id: taskId,
-          role,
-          profile: resolvedProfile.id,
-          engine: childEngine,
-          model: childModelLabel,
+          ...ledgerBase,
           approved: Boolean(confirmed),
           by: "user",
         });
@@ -3394,6 +3365,7 @@ export class SwarmController {
     const rollbackOwner = {};
     let claimedMembership: Membership | undefined;
     let splitCreated = false;
+    let launchedChildSessionId: string | undefined;
     let terminalId: string | undefined;
     let actualTerminalVersion = terminalVersion;
     let launcher: PiLauncher | undefined;
@@ -3436,6 +3408,7 @@ export class SwarmController {
       actualTerminalVersion = split.version;
       this.updateStatus(statusToken, "swarm: waiting for child session");
       const child = await this.waitForChild(launchId, operationSignal, owner, ownerGeneration);
+      launchedChildSessionId = child.sessionId;
       this.childRecords.set(child.sessionId, {
         taskId,
         role,
@@ -3450,30 +3423,19 @@ export class SwarmController {
       });
       this.recordLedger(ctx.cwd, {
         event: "spawn_ready",
-        task_id: taskId,
-        role,
-        profile: resolvedProfile.id,
-        engine: childEngine,
-        model: childModelLabel,
+        ...ledgerBase,
         session_id: child.sessionId,
         ready_ms: Math.max(0, this.deps.now() - spawnStartedAt),
       });
       let kickoffAccepted = false;
       if (task) {
         const self = membership.transport.peerDescription;
-        const issuedAt = this.deps.now();
-        const kickoff: SwarmMessage = {
-          id: this.deps.randomId("msg"),
-          fromSessionId: self.sessionId,
-          ...(self.name ? { fromName: self.name } : {}),
-          fromCwd: self.cwd,
+        const kickoff = this.createMessage(self, {
           toSessionId: child.sessionId,
           mode: "kickoff",
           text: task,
-          issuedAt,
-          expiresAt: issuedAt + DEFAULT_MESSAGE_TTL_MS,
           launchId,
-        };
+        });
         // Register before sending so a fast worker reply can match during the
         // acknowledgement wait; remove it again if the kickoff never goes out.
         this.pendingKickoffIds.add(kickoff.id);
@@ -3495,11 +3457,7 @@ export class SwarmController {
           kickoffAccepted = true;
           this.recordLedger(ctx.cwd, {
             event: "task_sent",
-            task_id: taskId,
-            role,
-            profile: resolvedProfile.id,
-            engine: childEngine,
-            model: childModelLabel,
+            ...ledgerBase,
             chars: task.length,
             mode: "kickoff",
           });
@@ -3525,14 +3483,13 @@ export class SwarmController {
         ...(recyclingLaunch ? { lineageId: recyclingLaunch.lineageId } : {}),
       };
     } catch (error) {
+      if (launchedChildSessionId && this.isCurrent(owner, ownerGeneration)) {
+        this.childRecords.delete(launchedChildSessionId);
+      }
       await releasePreLaunchResources();
       this.recordLedger(ctx.cwd, {
         event: "run_failed",
-        task_id: taskId,
-        role,
-        profile: resolvedProfile.id,
-        engine: childEngine,
-        model: childModelLabel,
+        ...ledgerBase,
         error_class: error instanceof Error ? error.name : "Error",
         retryable: false,
       });
@@ -3673,15 +3630,8 @@ export class SwarmController {
               { generation: lineage.currentGeneration },
             );
           }
-          activeContext?.shutdown();
-          if (idle && activeContext) {
-            const details: SwarmMessageDetails = { message };
-            this.pi.sendMessage(
-              { customType: SWARM_MESSAGE_TYPE, content: "", display: false, details },
-              { deliverAs: "followUp", triggerTurn: true },
-            );
-            activeContext.abort();
-          }
+          if (idle && activeContext) this.forceIdleShutdown(activeContext, { message });
+          else activeContext?.shutdown();
           return;
         }
         if (message.kind === "lead") {
@@ -3778,11 +3728,7 @@ export class SwarmController {
   }
 
   private async recoverProjectHandoffs(ctx: ExtensionContext): Promise<void> {
-    const directory = resolve(ctx.cwd, ".pi", "agent-swarm", "lineages");
-    const entries = await readdir(directory, { withFileTypes: true }).catch((error: unknown) => {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-      throw error;
-    });
+    const entries = await this.readLineageDirectory(ctx);
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
       let lineage = await readWorkerLineage(ctx.cwd, entry.name).catch(() => undefined);
@@ -3885,11 +3831,7 @@ export class SwarmController {
     );
     this.recordLedger(projectRoot, {
       event: "handoff_accepted",
-      task_id: lineageId,
-      role: "implementer",
-      profile: "default",
-      engine: "pi",
-      model: lineage.launch.model ?? "unknown",
+      ...this.taskLedgerBase(lineageId, "implementer", "default", "pi", lineage.launch.model ?? "unknown"),
       accepted: true,
       reason: `generation_${nextGeneration}`,
     });
@@ -4042,15 +3984,7 @@ export class SwarmController {
       const owner = workerCtx.sessionManager;
       const ownerGeneration = this.generation;
       this.lastExternalWorkerMessageId = message.id;
-      this.pi.sendMessage(
-        {
-          customType: SWARM_MESSAGE_TYPE,
-          content,
-          display: true,
-          details,
-        },
-        { deliverAs: "followUp", triggerTurn: false },
-      );
+      this.postFollowUp(content, { display: true, details });
       this.enqueueExternalWorkerTurn(workerCtx, message, owner, ownerGeneration);
       return false;
     }
@@ -4069,11 +4003,7 @@ export class SwarmController {
       const replyModel = childRecord?.model ?? this.currentModelRef(this.activeContext);
       this.recordLedger(this.activeContext.cwd, {
         event: "reply",
-        task_id: replyTaskId,
-        role: replyRole,
-        profile: replyProfile,
-        engine: replyEngine,
-        model: replyModel,
+        ...this.taskLedgerBase(replyTaskId, replyRole, replyProfile, replyEngine, replyModel),
         chars: message.text.length,
         mode: "reply",
       });
@@ -4091,64 +4021,19 @@ export class SwarmController {
             });
             this.recordLedger(this.activeContext.cwd, {
               event: "verdict",
-              task_id: replyTaskId,
-              role: "reviewer",
-              profile: replyProfile,
-              engine: replyEngine,
-              model: replyModel,
+              ...this.taskLedgerBase(replyTaskId, "reviewer", replyProfile, replyEngine, replyModel),
               verdict: parsedVerdict.verdict,
               source: message.fromSessionId,
               score: parsedVerdict.score,
             });
             if (parsedVerdict.verdict === "pass") {
-              const exactPending = this.pendingReviewTasks.get(replyTaskId);
-              if (exactPending) {
-                if (
-                  exactPending.recommendedReviewerProfile &&
-                  exactPending.recommendedReviewerProfile !== replyProfile
-                ) {
-                  governanceSuffix = formatQcProfileMismatchNotice({
-                    taskId: replyTaskId,
-                    reviewerProfile: replyProfile,
-                    requiredQcProfile: exactPending.recommendedReviewerProfile,
-                  });
-                } else {
-                  this.pendingReviewTasks.delete(replyTaskId);
-                }
-              } else {
-                // Separate reviewer spawns carry their own launchId/taskId: clear pending tasks
-                // whose required dedicated QC profile matches this reviewer's profile, and clear
-                // ordinary non-dedicated implementer tasks accepted by an independent reviewer.
-                let clearedAny = false;
-                for (const [pendingTaskId, info] of [...this.pendingReviewTasks.entries()]) {
-                  if (info.recommendedReviewerProfile === replyProfile || !info.recommendedReviewerProfile) {
-                    this.pendingReviewTasks.delete(pendingTaskId);
-                    clearedAny = true;
-                  }
-                }
-                if (!clearedAny) {
-                  const mismatchedDedicated = [...this.pendingReviewTasks.entries()].find(
-                    ([, info]) => info.recommendedReviewerProfile && info.recommendedReviewerProfile !== replyProfile,
-                  );
-                  if (mismatchedDedicated?.[1].recommendedReviewerProfile) {
-                    governanceSuffix = formatQcProfileMismatchNotice({
-                      taskId: mismatchedDedicated[0],
-                      reviewerProfile: replyProfile,
-                      requiredQcProfile: mismatchedDedicated[1].recommendedReviewerProfile,
-                    });
-                  }
-                }
-              }
+              governanceSuffix = this.applyReviewerPass(replyTaskId, replyProfile, message.text);
             } else if (parsedVerdict.verdict === "fail") {
               const consecutiveFails = this.verdictStore.consecutiveFailsForTask(replyTaskId);
               if (consecutiveFails >= MAX_CONSECUTIVE_REVIEWER_FAILS) {
                 this.recordLedger(this.activeContext.cwd, {
                   event: "run_escalated",
-                  task_id: replyTaskId,
-                  role: "lead",
-                  profile: replyProfile,
-                  engine: replyEngine,
-                  model: replyModel,
+                  ...this.taskLedgerBase(replyTaskId, "lead", replyProfile, replyEngine, replyModel),
                   reason: "reviewer_consecutive_failures",
                   budget_left: { consecutiveFails },
                 });
@@ -4215,11 +4100,7 @@ export class SwarmController {
       if (childRecord) {
         this.recordLedger(this.activeContext.cwd, {
           event: "run_completed",
-          task_id: replyTaskId,
-          role: replyRole,
-          profile: replyProfile,
-          engine: replyEngine,
-          model: replyModel,
+          ...this.taskLedgerBase(replyTaskId, replyRole, replyProfile, replyEngine, replyModel),
           tokens: null,
           wallclock_ms: Math.max(0, this.deps.now() - childRecord.startedAt),
           cost_usd: null,
@@ -4232,28 +4113,13 @@ export class SwarmController {
     const activeCtx = this.activeContext;
     const wantsExternalDirectDelivery =
       allowTrigger && !this.leaderRuntime.shouldDeferFollowUp() && (shouldTrigger || message.mode === "reply");
-    if (
-      wantsExternalDirectDelivery &&
-      activeCtx &&
-      this.isExternalDirectLeadActive(activeCtx) &&
-      this.activeDirectRuntime
-    ) {
+    if (wantsExternalDirectDelivery && activeCtx && this.isExternalDirectLeadActive(activeCtx)) {
       // M0 single-brain routing: when an external direct runtime (e.g. /agy on) owns the lead
       // loop, record the swarm message for visibility without waking the underlying Pi native model,
       // and deliver the prompt directly to the active external runtime queue. Every worker reply is
       // forwarded immediately so early exits are never swallowed behind another pending kickoff.
-      this.pi.sendMessage(
-        {
-          customType: SWARM_MESSAGE_TYPE,
-          content: deliveredContent,
-          display: true,
-          details,
-        },
-        { deliverAs: "followUp", triggerTurn: false },
-      );
-      this.externalRuntime.deliverToDirect({
-        runtimeId: this.activeDirectRuntime.runtimeId,
-        sessionId: activeCtx.sessionManager.getSessionId(),
+      this.postFollowUp(deliveredContent, { display: true, details });
+      this.deliverDirect(activeCtx, {
         prompt: deliveredContent,
         source: "swarm_message",
         messageId: message.id,
@@ -4261,21 +4127,67 @@ export class SwarmController {
       });
       return shouldTrigger;
     }
-    this.pi.sendMessage(
-      {
-        customType: SWARM_MESSAGE_TYPE,
-        content: deliveredContent,
-        display: true,
-        details,
-      },
-      {
-        deliverAs: "followUp",
-        // A replayed message must not start a turn while the restoring leader is still being
-        // configured; the successor kickoff starts it after setModel/setThinkingLevel.
-        triggerTurn: wantsTrigger,
-      },
-    );
+    this.postFollowUp(deliveredContent, { display: true, details, triggerTurn: wantsTrigger });
     return shouldTrigger;
+  }
+
+  private async countActiveChildren(limit: number, signal?: AbortSignal): Promise<number> {
+    let active = 0;
+    for (const meta of this.childRecords.values()) {
+      if (!meta.terminated) active += 1;
+    }
+    if (active < limit || !this.membership) return active;
+    try {
+      const peers = await this.membership.transport.listPeers(signal);
+      const liveIds = new Set(peers.map((peer) => peer.sessionId));
+      active = 0;
+      for (const [sessionId, meta] of this.childRecords) {
+        if (meta.terminated) continue;
+        if (!liveIds.has(sessionId)) {
+          meta.terminated = true;
+          continue;
+        }
+        active += 1;
+      }
+    } catch {
+      // Keep conservative local count if peer discovery is momentarily unavailable.
+    }
+    return active;
+  }
+
+  private applyReviewerPass(replyTaskId: string, replyProfile: string, text: string): string {
+    const explicitTaskId = extractReviewTargetTaskId(text);
+    const exactTaskId = explicitTaskId ?? (this.pendingReviewTasks.has(replyTaskId) ? replyTaskId : undefined);
+    if (exactTaskId) {
+      const pending = this.pendingReviewTasks.get(exactTaskId);
+      if (!pending) return "";
+      if (pending.recommendedReviewerProfile && pending.recommendedReviewerProfile !== replyProfile) {
+        return formatQcProfileMismatchNotice({
+          taskId: exactTaskId,
+          reviewerProfile: replyProfile,
+          requiredQcProfile: pending.recommendedReviewerProfile,
+        });
+      }
+      this.pendingReviewTasks.delete(exactTaskId);
+      return "";
+    }
+    const compatible = [...this.pendingReviewTasks].find(([, info]) =>
+      info.recommendedReviewerProfile ? info.recommendedReviewerProfile === replyProfile : replyProfile === "default",
+    );
+    if (compatible) {
+      this.pendingReviewTasks.delete(compatible[0]);
+      return "";
+    }
+    const mismatched = [...this.pendingReviewTasks].find(
+      ([, info]) => info.recommendedReviewerProfile && info.recommendedReviewerProfile !== replyProfile,
+    );
+    return mismatched?.[1].recommendedReviewerProfile
+      ? formatQcProfileMismatchNotice({
+          taskId: mismatched[0],
+          reviewerProfile: replyProfile,
+          requiredQcProfile: mismatched[1].recommendedReviewerProfile,
+        })
+      : "";
   }
 
   private isMessageFromLead(message: SwarmMessage): boolean {
@@ -4293,22 +4205,21 @@ export class SwarmController {
     return this.isMessageFromLead(message);
   }
 
-  private clearPendingKickoffsForSession(sessionId: string): void {
+  private prunePendingKickoffs(shouldDelete: (ownerSessionId: string) => boolean): void {
     for (const [kickoffId, ownerSessionId] of [...this.pendingKickoffOwners.entries()]) {
-      if (ownerSessionId === sessionId) {
+      if (shouldDelete(ownerSessionId)) {
         this.pendingKickoffOwners.delete(kickoffId);
         this.pendingKickoffIds.delete(kickoffId);
       }
     }
   }
 
+  private clearPendingKickoffsForSession(sessionId: string): void {
+    this.prunePendingKickoffs((ownerSessionId) => ownerSessionId === sessionId);
+  }
+
   private pruneDeadPendingKickoffs(livePeerSessionIds: ReadonlySet<string>): void {
-    for (const [kickoffId, ownerSessionId] of [...this.pendingKickoffOwners.entries()]) {
-      if (!livePeerSessionIds.has(ownerSessionId)) {
-        this.pendingKickoffOwners.delete(kickoffId);
-        this.pendingKickoffIds.delete(kickoffId);
-      }
-    }
+    this.prunePendingKickoffs((ownerSessionId) => !livePeerSessionIds.has(ownerSessionId));
     // If no other peers are alive in the group, any unowned kickoff IDs inherited from a
     // previous leader generation can never receive a reply; prune them cleanly.
     if (livePeerSessionIds.size === 0) {
@@ -4332,6 +4243,37 @@ export class SwarmController {
     void this.track(next);
   }
 
+  private isExternalTurnInterrupted(
+    result: Pick<ExternalWorkerInputResult, "sawQuota" | "ok" | "stopReason" | "error">,
+  ): boolean {
+    return (
+      !result.sawQuota &&
+      (!result.ok ||
+        result.stopReason === "cancelled" ||
+        result.stopReason === "permission_denied" ||
+        Boolean(result.error))
+    );
+  }
+
+  private formatExternalWorkerReply(
+    result: Pick<ExternalWorkerInputResult, "sawQuota" | "ok" | "stopReason" | "error" | "text">,
+    emptyText = "",
+  ): string {
+    return (
+      [
+        result.sawQuota
+          ? "[SWARM_SIGNAL:QUOTA_EXHAUSTED]"
+          : this.isExternalTurnInterrupted(result)
+            ? `[SWARM_SIGNAL:WORKER_TURN_INTERRUPTED stopReason=${result.stopReason}]`
+            : "",
+        result.text.trim(),
+        result.error ? `Error: ${result.error}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n\n") || emptyText
+    );
+  }
+
   private async relayExternalWorkerInputResult(
     ctx: ExtensionContext,
     result: ExternalWorkerInputResult,
@@ -4343,25 +4285,7 @@ export class SwarmController {
     if (!this.isCurrent(owner, ownerGeneration) || !this.membership) return;
     const targetSessionId = this.leadSessionId ?? this.parentSessionId;
     if (!targetSessionId || targetSessionId === ctx.sessionManager.getSessionId()) return;
-    const replyLines: string[] = [];
-    const interrupted =
-      !result.sawQuota &&
-      (!result.ok ||
-        result.stopReason === "cancelled" ||
-        result.stopReason === "permission_denied" ||
-        Boolean(result.error));
-    if (result.sawQuota) {
-      replyLines.push("[SWARM_SIGNAL:QUOTA_EXHAUSTED]");
-    } else if (interrupted) {
-      replyLines.push(`[SWARM_SIGNAL:WORKER_TURN_INTERRUPTED stopReason=${result.stopReason}]`);
-    }
-    if (result.text.trim()) {
-      replyLines.push(result.text.trim());
-    }
-    if (result.error) {
-      replyLines.push(`Error: ${result.error}`);
-    }
-    const replyText = replyLines.join("\n\n");
+    const replyText = this.formatExternalWorkerReply(result);
     if (!replyText) return;
     await this.send(
       ctx,
@@ -4386,6 +4310,7 @@ export class SwarmController {
     const taskId = this.recycling?.launch.lineageId ?? message.launchId ?? message.id;
     const modelRef = this.currentModelRef(ctx);
     const workerRole: WorkerRole = isWorkerRole(this.sessionRole) ? this.sessionRole : "implementer";
+    const ledgerBase = this.taskLedgerBase(taskId, workerRole, this.sessionProfile, "agy", modelRef);
     try {
       const result = await this.externalRuntime.runTurn(
         {
@@ -4398,39 +4323,17 @@ export class SwarmController {
         this.controller.signal,
       );
       if (!this.isCurrent(owner, ownerGeneration)) return;
-      const interrupted =
-        !result.sawQuota &&
-        (!result.ok ||
-          result.stopReason === "cancelled" ||
-          result.stopReason === "permission_denied" ||
-          Boolean(result.error));
-      if (result.sawQuota) {
-        this.noteModelQuota(modelRef);
+      const interrupted = this.isExternalTurnInterrupted(result);
+      if (result.sawQuota || interrupted) {
+        if (result.sawQuota) this.noteModelQuota(modelRef);
         this.recordLedger(ctx.cwd, {
           event: "run_failed",
-          task_id: taskId,
-          role: workerRole,
-          profile: this.sessionProfile,
-          engine: "agy",
-          model: modelRef,
-          error_class: "quota_exhausted",
-          retryable: true,
-          ...(result.usage ? { usage: result.usage } : {}),
-        });
-      } else if (interrupted) {
-        this.recordLedger(ctx.cwd, {
-          event: "run_failed",
-          task_id: taskId,
-          role: workerRole,
-          profile: this.sessionProfile,
-          engine: "agy",
-          model: modelRef,
-          error_class:
-            result.stopReason === "permission_denied"
-              ? "permission_denied"
-              : result.stopReason === "cancelled"
-                ? "cancelled"
-                : "external_turn_error",
+          ...ledgerBase,
+          error_class: result.sawQuota
+            ? "quota_exhausted"
+            : result.stopReason === "permission_denied" || result.stopReason === "cancelled"
+              ? result.stopReason
+              : "external_turn_error",
           retryable: true,
           ...(result.usage ? { usage: result.usage } : {}),
         });
@@ -4450,47 +4353,25 @@ export class SwarmController {
       if (budgetOutcome.status === "escalate") {
         this.recordLedger(ctx.cwd, {
           event: "run_escalated",
-          task_id: taskId,
-          role: workerRole,
-          profile: this.sessionProfile,
-          engine: "agy",
-          model: modelRef,
+          ...ledgerBase,
           reason: budgetOutcome.reason,
           budget_left: budgetOutcome.snapshot.budgetLeft,
         });
         this.notify(ctx, `Swarm budget escalation: ${budgetOutcome.detail}`, "warning");
       }
-      const totalTokens =
-        result.usage?.totalTokens ??
-        (result.usage?.inputTokens !== undefined || result.usage?.outputTokens !== undefined
-          ? (result.usage.inputTokens ?? 0) + (result.usage.outputTokens ?? 0)
-          : null);
       this.recordLedger(ctx.cwd, {
         event: "run_completed",
-        task_id: taskId,
-        role: workerRole,
-        profile: this.sessionProfile,
-        engine: "agy",
-        model: modelRef,
-        tokens: totalTokens,
+        ...ledgerBase,
+        tokens: computeTotalTokens(result.usage, null),
         wallclock_ms: Math.max(0, this.deps.now() - startedAt),
         cost_usd: result.usage?.costUsd ?? null,
         stop_reason: result.sawQuota ? "quota_exhausted" : result.stopReason,
         ...(result.usage ? { usage: result.usage } : {}),
       });
-      const replyLines: string[] = [];
-      if (result.sawQuota) {
-        replyLines.push("[SWARM_SIGNAL:QUOTA_EXHAUSTED]");
-      } else if (interrupted) {
-        replyLines.push(`[SWARM_SIGNAL:WORKER_TURN_INTERRUPTED stopReason=${result.stopReason}]`);
-      }
-      if (result.text.trim()) {
-        replyLines.push(result.text.trim());
-      }
-      if (result.error) {
-        replyLines.push(`Error: ${result.error}`);
-      }
-      const replyText = replyLines.join("\n\n") || `External runtime finished with stopReason=${result.stopReason}.`;
+      const replyText = this.formatExternalWorkerReply(
+        result,
+        `External runtime finished with stopReason=${result.stopReason}.`,
+      );
       await this.send(
         ctx,
         {
@@ -4507,11 +4388,7 @@ export class SwarmController {
       const errText = safeError(error);
       this.recordLedger(ctx.cwd, {
         event: "run_failed",
-        task_id: taskId,
-        role: workerRole,
-        profile: this.sessionProfile,
-        engine: "agy",
-        model: modelRef,
+        ...ledgerBase,
         error_class: error instanceof Error ? error.name : "ExternalRuntimeError",
         retryable: false,
       });
@@ -4567,57 +4444,31 @@ export class SwarmController {
     throw new Error(`Pi Agent Swarm child readiness timed out after ${this.deps.launchTimeoutMs}ms`);
   }
 
-  private async validateContextFiles(cwd: string, files?: readonly string[]): Promise<string[]> {
-    if (!files || files.length === 0) return [];
+  private async validateCanonicalPaths(
+    cwd: string,
+    values: readonly string[] | undefined,
+    kind: "contextFiles" | "readableDirs",
+  ): Promise<string[]> {
+    if (!values?.length) return [];
     const checkFile = this.deps.isFile ?? (async (value: string) => (await stat(value)).isFile());
-    const validated: string[] = [];
-    const seen = new Set<string>();
-    for (const raw of files) {
-      if (raw.includes("\0") || raw.trim().length === 0) {
-        throw new Error(`session_spawn contextFiles entry "${raw}" is invalid`);
-      }
-      const target = resolve(cwd, raw.trim());
+    const validated = new Set<string>();
+    for (const raw of values) {
+      if (raw.includes("\0") || !raw.trim()) throw new Error(`session_spawn ${kind} entry "${raw}" is invalid`);
       let canonical: string;
       try {
-        canonical = await this.deps.realpath(target);
-        if (!(await checkFile(canonical))) {
-          throw new Error("not a regular file");
-        }
+        canonical = await this.deps.realpath(resolve(cwd, raw.trim()));
+        const valid = kind === "contextFiles" ? await checkFile(canonical) : await this.deps.isDirectory(canonical);
+        if (!valid) throw new Error("invalid canonical path type");
       } catch {
-        throw new Error(`session_spawn contextFile does not exist or is not a readable file: ${raw}`);
+        throw new Error(
+          kind === "contextFiles"
+            ? `session_spawn contextFile does not exist or is not a readable file: ${raw}`
+            : `session_spawn readableDir does not exist or is not a directory: ${raw}`,
+        );
       }
-      if (!seen.has(canonical)) {
-        seen.add(canonical);
-        validated.push(canonical);
-      }
+      validated.add(canonical);
     }
-    return validated;
-  }
-
-  private async validateReadableDirs(cwd: string, dirs?: readonly string[]): Promise<string[]> {
-    if (!dirs || dirs.length === 0) return [];
-    const validated: string[] = [];
-    const seen = new Set<string>();
-    for (const raw of dirs) {
-      if (raw.includes("\0") || raw.trim().length === 0) {
-        throw new Error(`session_spawn readableDirs entry "${raw}" is invalid`);
-      }
-      const target = resolve(cwd, raw.trim());
-      let canonical: string;
-      try {
-        canonical = await this.deps.realpath(target);
-        if (!(await this.deps.isDirectory(canonical))) {
-          throw new Error("not a directory");
-        }
-      } catch {
-        throw new Error(`session_spawn readableDir does not exist or is not a directory: ${raw}`);
-      }
-      if (!seen.has(canonical)) {
-        seen.add(canonical);
-        validated.push(canonical);
-      }
-    }
-    return validated;
+    return [...validated];
   }
 
   private async resolveSpawnCwd(ctx: ExtensionContext, value?: string): Promise<string> {
@@ -4702,58 +4553,48 @@ export class SwarmController {
     return task;
   }
 
+  private writeStatus(ctx: ExtensionContext, key: string, text?: string): void {
+    try {
+      ctx.ui.setStatus(key, text);
+    } catch {
+      // Replaced UIs may reject best-effort status writes.
+    }
+  }
+
+  private setStatus(ctx: ExtensionContext, key: string, text?: string): void {
+    this.writeStatus(ctx, key, text);
+    if (isMissionLive(this.activeMission)) this.renderMissionStatus(ctx);
+  }
+
   private beginStatus(ctx: ExtensionContext, text: string): { ctx: ExtensionContext; text: string } {
     const token = { ctx, text };
     this.lastTransientStatusWidth = text ? visibleWidth(text) + 2 : 0;
-    try {
-      ctx.ui.setStatus(STATUS_KEY, text);
-    } catch {
-      // A replaced UI is allowed to reject best-effort cleanup.
-    }
-    if (isMissionLive(this.activeMission)) this.renderMissionStatus(ctx);
+    this.setStatus(ctx, STATUS_KEY, text);
     return token;
   }
 
   private updateStatus(token: { ctx: ExtensionContext; text: string }, text: string): void {
     token.text = text;
     this.lastTransientStatusWidth = text ? visibleWidth(text) + 2 : 0;
-    try {
-      token.ctx.ui.setStatus(STATUS_KEY, text);
-    } catch {
-      // A replaced UI is allowed to reject best-effort updates.
-    }
-    if (isMissionLive(this.activeMission)) this.renderMissionStatus(token.ctx);
+    this.setStatus(token.ctx, STATUS_KEY, text);
   }
 
   private endStatus(token: { ctx: ExtensionContext; text: string }): void {
     this.lastTransientStatusWidth = 0;
-    try {
-      token.ctx.ui.setStatus(STATUS_KEY, undefined);
-    } catch {
-      // A replaced UI is allowed to reject best-effort cleanup.
-    }
-    if (isMissionLive(this.activeMission)) this.renderMissionStatus(token.ctx);
+    this.setStatus(token.ctx, STATUS_KEY);
   }
 
   private clearStatus(ctx: ExtensionContext): void {
     this.lastTransientStatusWidth = 0;
-    try {
-      ctx.ui.setStatus(STATUS_KEY, undefined);
-    } catch {
-      // A replaced UI is allowed to reject best-effort cleanup.
-    }
-    if (isMissionLive(this.activeMission)) this.renderMissionStatus(ctx);
+    this.setStatus(ctx, STATUS_KEY);
   }
 
   private clearRosterStatus(ctx: ExtensionContext): void {
     this.lastRosterBadgeWidth = 0;
-    this.lastLeaderGenWidth = 0;
-    try {
-      ctx.ui.setStatus(ROSTER_STATUS_KEY, undefined);
-      ctx.ui.setStatus(LEADER_GEN_STATUS_KEY, undefined);
-    } catch {
-      // A replaced UI is allowed to reject best-effort cleanup.
-    }
+    this.lastRosterBadgeKey = "";
+    this.lastRosterBadge = "";
+    this.writeStatus(ctx, ROSTER_STATUS_KEY);
+    this.writeStatus(ctx, LEADER_GEN_STATUS_KEY);
     if (isMissionLive(this.activeMission)) this.renderMissionStatus(ctx);
   }
 
@@ -4851,24 +4692,23 @@ export class SwarmController {
     const columns = this.deps.terminalColumns?.() ?? DEFAULT_TERMINAL_COLUMNS;
     const missionLive = isMissionLive(this.activeMission);
     const leaderGeneration = role === "LEADER" && !missionLive ? this.resolveLeaderGenerationInfo() : undefined;
-    const status = buildRosterBadge({
-      name,
-      sessionId,
-      color,
-      role,
-      columns,
-      ...(leaderGeneration ? { leaderGeneration } : {}),
-    });
-    this.lastRosterBadgeWidth = visibleWidth(status);
-    // Generation is now rendered natively inside the SWM header or LEADER badge (G-4),
-    // so clear the legacy plain-text `swarm-leader-gen` status to avoid duplicate badges.
-    this.lastLeaderGenWidth = 0;
-    try {
-      ctx.ui.setStatus(ROSTER_STATUS_KEY, status);
-      ctx.ui.setStatus(LEADER_GEN_STATUS_KEY, undefined);
-    } catch {
-      // A replaced UI is allowed to reject best-effort status.
+    const badgeKey = JSON.stringify({ name, sessionId, color, role, columns, leaderGeneration });
+    if (badgeKey !== this.lastRosterBadgeKey) {
+      this.lastRosterBadge = buildRosterBadge({
+        name,
+        sessionId,
+        color,
+        role,
+        columns,
+        ...(leaderGeneration ? { leaderGeneration } : {}),
+      });
+      this.lastRosterBadgeWidth = visibleWidth(this.lastRosterBadge);
+      this.lastRosterBadgeKey = badgeKey;
     }
+    const status = this.lastRosterBadge;
+    // Clear the legacy generation status; the roster and mission badges render it natively.
+    this.writeStatus(ctx, ROSTER_STATUS_KEY, status);
+    this.writeStatus(ctx, LEADER_GEN_STATUS_KEY);
     this.renderMissionStatus(ctx);
   }
 
@@ -4896,13 +4736,7 @@ export class SwarmController {
       ...(target.name ? { name: target.name } : {}),
       at: this.deps.now(),
     };
-    const temporary = `${path}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
-    try {
-      await writeFile(temporary, `${JSON.stringify(record)}\n`, { encoding: "utf8", flag: "wx" });
-      await rename(temporary, path);
-    } finally {
-      await rm(temporary, { force: true }).catch(() => undefined);
-    }
+    await writeFileAtomic(path, `${JSON.stringify(record)}\n`);
     this.assertCurrentContext(ctx);
     if (target.sessionId !== this.committedLeadSessionId) {
       this.committedLeadSessionId = undefined;
@@ -4912,6 +4746,9 @@ export class SwarmController {
     this.defaultLead = false;
     if (target.sessionId === ctx.sessionManager.getSessionId()) {
       this.sessionRole = "lead";
+    } else if (this.sessionRole === "lead") {
+      this.sessionRole = "implementer";
+      await this.leadMcpBridge.stop().catch(() => undefined);
     }
     this.activateSwarmToolsForRole(ctx);
     if (broadcast) await this.broadcastLeadChange(target);
@@ -5104,19 +4941,12 @@ export class SwarmController {
     if (!membership || !routeSessionId) return;
     const self = membership.transport.peerDescription;
     if (routeSessionId === self.sessionId) return;
-    const issuedAt = this.deps.now();
-    const message: SwarmMessage = {
-      id: this.deps.randomId("msg"),
-      fromSessionId: self.sessionId,
-      ...(self.name ? { fromName: self.name } : {}),
-      fromCwd: self.cwd,
+    const message = this.createMessage(self, {
       toSessionId: routeSessionId,
       mode: "notify",
-      text: truncateToBytes(text, MAX_MESSAGE_BYTES),
+      text: truncateUtf8Bytes(text, MAX_MESSAGE_BYTES),
       kind: "steer",
-      issuedAt,
-      expiresAt: issuedAt + DEFAULT_MESSAGE_TTL_MS,
-    };
+    });
     this.relayChain = this.relayChain
       .then(() => membership.transport.send(routeSessionId, message, this.controller.signal))
       .then(
@@ -5135,22 +4965,15 @@ export class SwarmController {
     } catch {
       return; // the watcher poll reconciles missed notifications
     }
-    const issuedAt = this.deps.now();
     const text = `lead changed to ${target.name ?? target.sessionId}`;
     for (const peer of peers) {
       if (peer.sessionId === self.sessionId) continue;
-      const message: SwarmMessage = {
-        id: this.deps.randomId("msg"),
-        fromSessionId: self.sessionId,
-        ...(self.name ? { fromName: self.name } : {}),
-        fromCwd: self.cwd,
+      const message = this.createMessage(self, {
         toSessionId: peer.sessionId,
         mode: "notify",
         text,
         kind: "lead",
-        issuedAt,
-        expiresAt: issuedAt + DEFAULT_MESSAGE_TTL_MS,
-      };
+      });
       try {
         await membership.transport.send(peer.sessionId, message);
       } catch {
@@ -5225,13 +5048,25 @@ function hasPersistedLeaderActivation(ctx: ExtensionContext): boolean {
   return false;
 }
 
-function recentSwarmState(ctx: ExtensionContext): {
+interface RecentSwarmState {
   messageIds: string[];
   consumedLaunchIds: Set<string>;
-} {
+}
+
+const recentSwarmStateCache = new WeakMap<
+  object,
+  { length: number; first: unknown; last: unknown; value: RecentSwarmState }
+>();
+
+function recentSwarmState(ctx: ExtensionContext): RecentSwarmState {
+  const branch = ctx.sessionManager.getBranch();
+  const cached = recentSwarmStateCache.get(ctx.sessionManager);
+  if (cached?.length === branch.length && cached.first === branch[0] && cached.last === branch.at(-1)) {
+    return cached.value;
+  }
   const messageIds: string[] = [];
   const consumedLaunchIds = new Set<string>();
-  for (const entry of ctx.sessionManager.getBranch().slice(-1_024)) {
+  for (const entry of branch.slice(-1_024)) {
     if (!isRecord(entry) || entry.type !== "custom_message" || entry.customType !== SWARM_MESSAGE_TYPE) {
       continue;
     }
@@ -5244,53 +5079,59 @@ function recentSwarmState(ctx: ExtensionContext): {
       consumedLaunchIds.add(details.message.launchId);
     }
   }
-  return { messageIds, consumedLaunchIds };
-}
-
-function combineSignals(...signals: Array<AbortSignal | undefined>): AbortSignal {
-  const concrete = signals.filter((signal): signal is AbortSignal => signal !== undefined);
-  return concrete.length === 0
-    ? new AbortController().signal
-    : concrete.length === 1
-      ? concrete[0]
-      : AbortSignal.any(concrete);
-}
-
-async function abortableSleep(milliseconds: number, signal?: AbortSignal): Promise<void> {
-  throwIfAborted(signal, "Pi Agent Swarm wait aborted");
-  await new Promise<void>((resolvePromise, rejectPromise) => {
-    const finish = (error?: Error) => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", abort);
-      if (error) rejectPromise(error);
-      else resolvePromise();
-    };
-    const timer = setTimeout(() => finish(), milliseconds);
-    const abort = () => finish(abortError("Pi Agent Swarm wait aborted"));
-    signal?.addEventListener("abort", abort, { once: true });
-    if (signal?.aborted) abort();
+  const value = { messageIds, consumedLaunchIds };
+  recentSwarmStateCache.set(ctx.sessionManager, {
+    length: branch.length,
+    first: branch[0],
+    last: branch.at(-1),
+    value,
   });
-}
-
-function throwIfAborted(signal: AbortSignal | undefined, message: string): void {
-  if (signal?.aborted) throw abortError(message);
-}
-
-function abortError(message: string): Error {
-  const error = new Error(message);
-  error.name = "AbortError";
-  return error;
+  return value;
 }
 
 function staleError(): Error {
   return new Error("Pi Agent Swarm session is stale");
 }
 
-function truncateToBytes(value: string, maxBytes: number): string {
-  if (Buffer.byteLength(value, "utf8") <= maxBytes) return value;
-  return Buffer.from(value, "utf8").subarray(0, maxBytes).toString("utf8");
+function formatGenerationCap(maxReplacements: number | null): string {
+  return maxReplacements === null ? "∞" : String(maxReplacements + 1);
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+function formatUnreviewedResidual(taskId: string, info: ReloadPendingReviewTask): string {
+  return info.recommendedReviewerProfile
+    ? `Unreviewed ${info.implementerProfile} task "${taskId}" (${info.implementerName}) — final-draft QC via role="reviewer", profile="${info.recommendedReviewerProfile}" not yet passed`
+    : `Unreviewed implementer task "${taskId}" (${info.implementerName})`;
+}
+
+function computeTotalTokens(
+  usage: { totalTokens?: number; inputTokens?: number; outputTokens?: number } | undefined,
+  fallback: number | null | undefined,
+): number | null {
+  return (
+    usage?.totalTokens ??
+    (typeof usage?.inputTokens === "number" || typeof usage?.outputTokens === "number"
+      ? (usage?.inputTokens ?? 0) + (usage?.outputTokens ?? 0)
+      : (fallback ?? null))
+  );
+}
+
+function extractReviewTargetTaskId(text: string): string | undefined {
+  const candidates = extractJsonCandidates(text);
+  for (let i = candidates.length - 1; i >= 0; i -= 1) {
+    const candidate = candidates[i];
+    if (!candidate) continue;
+    try {
+      const parsed: unknown = JSON.parse(candidate);
+      if (!isRecord(parsed)) continue;
+      for (const object of [parsed, ...(isRecord(parsed.metadata) ? [parsed.metadata] : [])]) {
+        for (const key of ["taskId", "task_id", "targetTaskId", "target_task_id"]) {
+          const value = object[key];
+          if (typeof value === "string" && value.trim()) return value.trim();
+        }
+      }
+    } catch {
+      // The authoritative verdict parser handles non-JSON reviewer prose.
+    }
+  }
+  return undefined;
 }

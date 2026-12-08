@@ -3,6 +3,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Type } from "typebox";
 import { swarmColorName } from "./color.js";
 import type { WorkerHandoffContent, WorkerTaskStatus } from "./context-recycling.js";
+import { pickDefined } from "./internal-utils.js";
 import type { LeaderBudgetOverrideInput, LeaderHandoffContent } from "./leader-recycling.js";
 import type { WORKER_ROLES } from "./profiles.js";
 import type { SwarmMessage } from "./protocol.js";
@@ -131,21 +132,20 @@ const activateSchema = Type.Object(
   { additionalProperties: false },
 );
 
-const handoffSchema = Type.Object(
-  {
-    originalObjective: Type.String({ maxLength: 8_192 }),
-    currentState: Type.String({ maxLength: 8_192 }),
-    completedWork: Type.String({ maxLength: 8_192 }),
-    remainingWork: Type.String({ maxLength: 8_192 }),
-    modifiedFiles: Type.String({ maxLength: 8_192 }),
-    verification: Type.String({ maxLength: 8_192 }),
-    decisions: Type.String({ maxLength: 8_192 }),
-    blocker: Type.String({ maxLength: 8_192 }),
-    nextAction: Type.String({ maxLength: 8_192 }),
-    artifacts: Type.Array(Type.String({ maxLength: 4_096 }), { maxItems: 32 }),
-  },
-  { additionalProperties: false },
-);
+const handoffFields = {
+  originalObjective: Type.String({ maxLength: 8_192 }),
+  currentState: Type.String({ maxLength: 8_192 }),
+  completedWork: Type.String({ maxLength: 8_192 }),
+  remainingWork: Type.String({ maxLength: 8_192 }),
+  modifiedFiles: Type.String({ maxLength: 8_192 }),
+  verification: Type.String({ maxLength: 8_192 }),
+  decisions: Type.String({ maxLength: 8_192 }),
+  blocker: Type.String({ maxLength: 8_192 }),
+  nextAction: Type.String({ maxLength: 8_192 }),
+  artifacts: Type.Array(Type.String({ maxLength: 4_096 }), { maxItems: 32 }),
+};
+
+const handoffSchema = Type.Object(handoffFields, { additionalProperties: false });
 
 const budgetOverrideSchema = Type.Object(
   {
@@ -202,19 +202,7 @@ const budgetOverrideSchema = Type.Object(
 );
 
 const leaderHandoffSchema = Type.Object(
-  {
-    originalObjective: Type.String({ maxLength: 8_192 }),
-    currentState: Type.String({ maxLength: 8_192 }),
-    completedWork: Type.String({ maxLength: 8_192 }),
-    remainingWork: Type.String({ maxLength: 8_192 }),
-    modifiedFiles: Type.String({ maxLength: 8_192 }),
-    verification: Type.String({ maxLength: 8_192 }),
-    decisions: Type.String({ maxLength: 8_192 }),
-    blocker: Type.String({ maxLength: 8_192 }),
-    nextAction: Type.String({ maxLength: 8_192 }),
-    artifacts: Type.Array(Type.String({ maxLength: 4_096 }), { maxItems: 32 }),
-    budgetOverride: Type.Optional(budgetOverrideSchema),
-  },
+  { ...handoffFields, budgetOverride: Type.Optional(budgetOverrideSchema) },
   { additionalProperties: false },
 );
 
@@ -481,17 +469,10 @@ export function registerSwarmTools(pi: ExtensionAPI, controller: SwarmToolContro
       }
       const result = await controller.activateLeader(
         ctx,
-        {
-          trigger: params.trigger,
-          reason: params.reason,
-          ...(params.workstreams !== undefined ? { workstreams: params.workstreams } : {}),
-        },
+        { trigger: params.trigger, reason: params.reason, ...pickDefined(params, ["workstreams"]) },
         signal,
       );
-      return {
-        content: [{ type: "text", text: result.message }],
-        details: result,
-      };
+      return textResult(result.message, result);
     },
   });
 
@@ -513,25 +494,12 @@ export function registerSwarmTools(pi: ExtensionAPI, controller: SwarmToolContro
     parameters: spawnSchema,
     executionMode: "sequential",
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
-      onUpdate?.({
-        content: [
-          {
-            type: "text",
-            text: "Preparing a Pi session launch in an external terminal window…",
-          },
-        ],
-        details: { phase: "preparing" },
-      });
+      onUpdate?.(textResult("Preparing a Pi session launch in an external terminal window…", { phase: "preparing" }));
       const result = await controller.spawn(ctx, params, signal);
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Pi session ${safeTerminalLine(result.name ?? result.sessionId)} is ready in an external window (${safeTerminalLine(result.cwd)}).${result.kickoffAccepted ? " Its first task was accepted." : " No first task was sent."}`,
-          },
-        ],
-        details: result,
-      };
+      return textResult(
+        `Pi session ${safeTerminalLine(result.name ?? result.sessionId)} is ready in an external window (${safeTerminalLine(result.cwd)}).${result.kickoffAccepted ? " Its first task was accepted." : " No first task was sent."}`,
+        result,
+      );
     },
   });
 
@@ -551,173 +519,109 @@ export function registerSwarmTools(pi: ExtensionAPI, controller: SwarmToolContro
     parameters: busSchema,
     executionMode: "sequential",
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      const msgFields = ["targetSessionId", "message", "mode", "replyTo", "taskStatus", "handoff"] as const;
       if (params.action === "leader_budget") {
-        assertAbsent(params.targetSessionId, "targetSessionId", "leader_budget");
-        assertAbsent(params.message, "message", "leader_budget");
-        assertAbsent(params.mode, "mode", "leader_budget");
-        assertAbsent(params.replyTo, "replyTo", "leader_budget");
-        assertAbsent(params.taskStatus, "taskStatus", "leader_budget");
-        assertAbsent(params.handoff, "handoff", "leader_budget");
-        assertAbsent(params.branches, "branches", "leader_budget");
+        assertAbsentFields(params, [...msgFields, "branches"], "leader_budget");
         if (!controller.manageLeaderBudget) throw new Error("session_bus leader_budget is unavailable");
         if (!params.budgetAction) {
           throw new Error('session_bus budgetAction ("status" | "expand") is required for action leader_budget');
         }
         const result = await controller.manageLeaderBudget(ctx, {
           budgetAction: params.budgetAction,
-          ...(params.addGenerations !== undefined ? { addGenerations: params.addGenerations } : {}),
-          ...(params.maxGenerations !== undefined ? { maxGenerations: params.maxGenerations } : {}),
-          ...(params.maxReplacements !== undefined ? { maxReplacements: params.maxReplacements } : {}),
-          ...(params.unlimited !== undefined ? { unlimited: params.unlimited } : {}),
-          ...(params.userAuthorizedUnlimited !== undefined
-            ? { userAuthorizedUnlimited: params.userAuthorizedUnlimited }
-            : {}),
-          ...(params.userAuthorization !== undefined ? { userAuthorization: params.userAuthorization } : {}),
-          ...(params.reason !== undefined ? { reason: params.reason } : {}),
+          ...pickDefined(params, [
+            "addGenerations",
+            "maxGenerations",
+            "maxReplacements",
+            "unlimited",
+            "userAuthorizedUnlimited",
+            "userAuthorization",
+            "reason",
+          ]),
         });
-        return {
-          content: [{ type: "text", text: result.message }],
-          details: result,
-        };
+        return textResult(result.message, result);
       }
 
       if (params.action === "mission") {
-        assertAbsent(params.targetSessionId, "targetSessionId", "mission");
-        assertAbsent(params.message, "message", "mission");
-        assertAbsent(params.mode, "mode", "mission");
-        assertAbsent(params.replyTo, "replyTo", "mission");
-        assertAbsent(params.taskStatus, "taskStatus", "mission");
-        assertAbsent(params.handoff, "handoff", "mission");
-        assertAbsent(params.branches, "branches", "mission");
+        assertAbsentFields(params, [...msgFields, "branches"], "mission");
         if (!controller.manageMission) throw new Error("session_bus mission is unavailable");
         if (!params.missionAction) {
           throw new Error('session_bus missionAction ("start" | "complete" | "status") is required for action mission');
         }
         const result = await controller.manageMission(ctx, {
           missionAction: params.missionAction,
-          ...(params.firstPrinciples !== undefined ? { firstPrinciples: params.firstPrinciples } : {}),
-          ...(params.acceptanceCriteria !== undefined ? { acceptanceCriteria: params.acceptanceCriteria } : {}),
-          ...(params.constraints !== undefined ? { constraints: params.constraints } : {}),
-          ...(params.estimatedMinutes !== undefined ? { estimatedMinutes: params.estimatedMinutes } : {}),
-          ...(params.summary !== undefined ? { summary: params.summary } : {}),
-          ...(params.outcome !== undefined ? { outcome: params.outcome } : {}),
-          ...(params.residuals !== undefined ? { residuals: params.residuals } : {}),
+          ...pickDefined(params, [
+            "firstPrinciples",
+            "acceptanceCriteria",
+            "constraints",
+            "estimatedMinutes",
+            "summary",
+            "outcome",
+            "residuals",
+          ]),
         });
-        return {
-          content: [{ type: "text", text: result.message }],
-          details: result,
-        };
+        return textResult(result.message, result);
       }
 
       if (params.action === "catalog") {
-        assertAbsent(params.targetSessionId, "targetSessionId", "catalog");
-        assertAbsent(params.message, "message", "catalog");
-        assertAbsent(params.mode, "mode", "catalog");
-        assertAbsent(params.replyTo, "replyTo", "catalog");
-        assertAbsent(params.taskStatus, "taskStatus", "catalog");
-        assertAbsent(params.handoff, "handoff", "catalog");
-        assertAbsent(params.branches, "branches", "catalog");
+        assertAbsentFields(params, [...msgFields, "branches"], "catalog");
         if (!controller.catalog) throw new Error("session_bus catalog is unavailable");
         const catalog = controller.catalog(ctx);
-        return {
-          content: [{ type: "text", text: catalog.summary }],
-          details: catalog,
-        };
+        return textResult(catalog.summary, catalog);
       }
 
       if (params.action === "fanout") {
-        assertAbsent(params.targetSessionId, "targetSessionId", "fanout");
-        assertAbsent(params.message, "message", "fanout");
-        assertAbsent(params.mode, "mode", "fanout");
-        assertAbsent(params.replyTo, "replyTo", "fanout");
-        assertAbsent(params.taskStatus, "taskStatus", "fanout");
-        assertAbsent(params.handoff, "handoff", "fanout");
+        assertAbsentFields(params, msgFields, "fanout");
         if (!controller.fanout) throw new Error("session_bus fanout is unavailable");
-        if (!params.branches || params.branches.length === 0) {
-          throw new Error("session_bus branches is required for action fanout");
-        }
+        if (!params.branches?.length) throw new Error("session_bus branches is required for action fanout");
         const summary = await controller.fanout(
           ctx,
-          {
-            branches: params.branches,
-            ...(params.deadlineMs !== undefined ? { deadlineMs: params.deadlineMs } : {}),
-            ...(params.allowPartial !== undefined ? { allowPartial: params.allowPartial } : {}),
-          },
+          { branches: params.branches, ...pickDefined(params, ["deadlineMs", "allowPartial"]) },
           signal,
         );
-        return {
-          content: [{ type: "text", text: `Fan-out join completed: ${JSON.stringify(summary)}` }],
-          details: summary,
-        };
+        return textResult(`Fan-out join completed: ${JSON.stringify(summary)}`, summary);
       }
 
       if (params.action === "list") {
-        assertAbsent(params.targetSessionId, "targetSessionId", "list");
-        assertAbsent(params.message, "message", "list");
-        assertAbsent(params.mode, "mode", "list");
-        assertAbsent(params.replyTo, "replyTo", "list");
-        assertAbsent(params.taskStatus, "taskStatus", "list");
-        assertAbsent(params.handoff, "handoff", "list");
+        assertAbsentFields(params, msgFields, "list");
         const snapshot = await controller.snapshot(signal);
         if (!snapshot.connected) {
-          return {
-            content: [{ type: "text", text: "Pi Agent Swarm is not connected to a local group." }],
-            details: { connected: false, peers: [] },
-          };
+          return textResult("Pi Agent Swarm is not connected to a local group.", { connected: false, peers: [] });
         }
         return peerListResult(snapshot);
       }
 
       if (params.action === "shutdown") {
-        assertAbsent(params.message, "message", "shutdown");
-        assertAbsent(params.mode, "mode", "shutdown");
-        assertAbsent(params.replyTo, "replyTo", "shutdown");
-        assertAbsent(params.taskStatus, "taskStatus", "shutdown");
-        assertAbsent(params.handoff, "handoff", "shutdown");
+        assertAbsentFields(params, ["message", "mode", "replyTo", "taskStatus", "handoff"], "shutdown");
         const shutdownTarget = required(params.targetSessionId, "targetSessionId");
-        const result = await controller.shutdownPeer(ctx, shutdownTarget, signal);
-        return shutdownResult(result, shutdownTarget);
+        return formatAckResult(await controller.shutdownPeer(ctx, shutdownTarget, signal), shutdownTarget, "shutdown");
       }
 
       if (params.action === "handoff") {
-        assertAbsent(params.targetSessionId, "targetSessionId", "handoff");
-        assertAbsent(params.message, "message", "handoff");
-        assertAbsent(params.mode, "mode", "handoff");
-        assertAbsent(params.replyTo, "replyTo", "handoff");
-        assertAbsent(params.taskStatus, "taskStatus", "handoff");
+        assertAbsentFields(params, ["targetSessionId", "message", "mode", "replyTo", "taskStatus"], "handoff");
         if (!params.handoff) throw new Error("session_bus handoff is required for this action");
         const result = await controller.publishHandoff(ctx, params.handoff, signal);
-        return {
-          content: [{ type: "text", text: `Worker handoff is ready: ${safeTerminalLine(result.handoffPath)}` }],
-          details: result,
-        };
+        return textResult(`Worker handoff is ready: ${safeTerminalLine(result.handoffPath)}`, result);
       }
 
       const targetSessionId = required(params.targetSessionId, "targetSessionId");
       const message = required(params.message, "message");
       if (params.action === "send") {
-        assertAbsent(params.replyTo, "replyTo", "send");
-        assertAbsent(params.taskStatus, "taskStatus", "send");
-        assertAbsent(params.handoff, "handoff", "send");
-        const mode = params.mode ?? "notify";
-        const result = await controller.send(ctx, { targetSessionId, text: message, mode }, signal);
-        return deliveryResult(result, targetSessionId);
+        assertAbsentFields(params, ["replyTo", "taskStatus", "handoff"], "send");
+        const result = await controller.send(
+          ctx,
+          { targetSessionId, text: message, mode: params.mode ?? "notify" },
+          signal,
+        );
+        return formatAckResult(result, targetSessionId, "message");
       }
-      assertAbsent(params.mode, "mode", "reply");
+      assertAbsentFields(params, ["mode"], "reply");
       const replyTo = required(params.replyTo, "replyTo");
       const result = await controller.send(
         ctx,
-        {
-          targetSessionId,
-          text: message,
-          mode: "reply",
-          replyTo,
-          ...(params.taskStatus ? { taskStatus: params.taskStatus } : {}),
-          ...(params.handoff ? { handoff: params.handoff } : {}),
-        },
+        { targetSessionId, text: message, mode: "reply", replyTo, ...pickDefined(params, ["taskStatus", "handoff"]) },
         signal,
       );
-      return deliveryResult(result, targetSessionId);
+      return formatAckResult(result, targetSessionId, "message");
     },
   });
 
@@ -793,56 +697,37 @@ function createPeerListResult(snapshot: SwarmSnapshot, peers: SwarmSnapshot["pee
   };
 }
 
-function deliveryResult(result: { message: SwarmMessage; acknowledgement: SwarmDeliveryAck }, targetSessionId: string) {
-  if (!result.acknowledgement.accepted) {
-    const code = result.acknowledgement.code ? ` [${result.acknowledgement.code}]` : "";
-    const retry = result.acknowledgement.retryAfterMs
-      ? ` Retry after about ${result.acknowledgement.retryAfterMs}ms.`
-      : "";
-    throw new Error(
-      `Pi Agent Swarm session ${safeTerminalLine(targetSessionId)} rejected the message${code}: ${safeTerminalLine(result.acknowledgement.error ?? "unknown reason")}.${retry}`,
-    );
-  }
-  return {
-    content: [
-      {
-        type: "text" as const,
-        text: `Pi Agent Swarm session ${safeTerminalLine(targetSessionId)} accepted message ${safeTerminalLine(result.message.id)}${result.acknowledgement.duplicate ? " as an already-seen duplicate" : ""}. This does not prove remote task completion.`,
-      },
-    ],
-    details: {
-      messageId: result.message.id,
-      targetSessionId,
-      accepted: true,
-      duplicate: result.acknowledgement.duplicate,
-    },
-  };
+function textResult<T>(text: string, details: T) {
+  return { content: [{ type: "text" as const, text }], details };
 }
 
-function shutdownResult(result: { message: SwarmMessage; acknowledgement: SwarmDeliveryAck }, targetSessionId: string) {
+function formatAckResult(
+  result: { message: SwarmMessage; acknowledgement: SwarmDeliveryAck },
+  targetSessionId: string,
+  kind: "message" | "shutdown",
+) {
+  const safeTarget = safeTerminalLine(targetSessionId);
+  const safeMsgId = safeTerminalLine(result.message.id);
   if (!result.acknowledgement.accepted) {
     const code = result.acknowledgement.code ? ` [${result.acknowledgement.code}]` : "";
     const retry = result.acknowledgement.retryAfterMs
       ? ` Retry after about ${result.acknowledgement.retryAfterMs}ms.`
       : "";
+    const noun = kind === "shutdown" ? "the shutdown request" : "the message";
     throw new Error(
-      `Pi Agent Swarm session ${safeTerminalLine(targetSessionId)} rejected the shutdown request${code}: ${safeTerminalLine(result.acknowledgement.error ?? "unknown reason")}.${retry}`,
+      `Pi Agent Swarm session ${safeTarget} rejected ${noun}${code}: ${safeTerminalLine(result.acknowledgement.error ?? "unknown reason")}.${retry}`,
     );
   }
-  return {
-    content: [
-      {
-        type: "text" as const,
-        text: `Pi Agent Swarm session ${safeTerminalLine(targetSessionId)} accepted the shutdown request (message ${safeTerminalLine(result.message.id)}). The peer was asked to shut down gracefully; this does not guarantee it has exited yet.`,
-      },
-    ],
-    details: {
-      messageId: result.message.id,
-      targetSessionId,
-      accepted: true,
-      duplicate: result.acknowledgement.duplicate,
-    },
-  };
+  const text =
+    kind === "shutdown"
+      ? `Pi Agent Swarm session ${safeTarget} accepted the shutdown request (message ${safeMsgId}). The peer was asked to shut down gracefully; this does not guarantee it has exited yet.`
+      : `Pi Agent Swarm session ${safeTarget} accepted message ${safeMsgId}${result.acknowledgement.duplicate ? " as an already-seen duplicate" : ""}. This does not prove remote task completion.`;
+  return textResult(text, {
+    messageId: result.message.id,
+    targetSessionId,
+    accepted: true,
+    duplicate: result.acknowledgement.duplicate,
+  });
 }
 
 function required(value: string | undefined, field: string): string {
@@ -852,6 +737,8 @@ function required(value: string | undefined, field: string): string {
   return value;
 }
 
-function assertAbsent(value: unknown, field: string, action: string): void {
-  if (value !== undefined) throw new Error(`session_bus ${field} is not accepted for action ${action}`);
+function assertAbsentFields(params: Record<string, unknown>, fields: readonly string[], action: string): void {
+  for (const field of fields) {
+    if (params[field] !== undefined) throw new Error(`session_bus ${field} is not accepted for action ${action}`);
+  }
 }

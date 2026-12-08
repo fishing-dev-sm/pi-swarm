@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { getPackageDir } from "@earendil-works/pi-coding-agent";
+import { isRecord } from "./internal-utils.js";
 
 const CORE_PACKAGE_NAME = "@earendil-works/pi-coding-agent";
 const MAX_DISPLAY_PATH_BYTES = 500;
@@ -137,8 +138,4 @@ function resolutionError(packageDirectory: string, reason: string): PiInvocation
   return new PiInvocationError(
     `Unable to resolve the Pi CLI from ${JSON.stringify(displayed)}: ${reason}. Reinstall the matching Pi core package before spawning a session.`,
   );
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

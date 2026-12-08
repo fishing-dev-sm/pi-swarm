@@ -1,4 +1,5 @@
-import { resolve } from "node:path";
+import { realpathSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import type { ResolvedWorkerProfile, WorkerRole } from "./profiles.js";
 import type { SwarmIsolationMode } from "./worktree.js";
 
@@ -78,7 +79,7 @@ export function precheckFanoutBatch(branches: readonly FanoutBranchSpec[], optio
     }
 
     if (branch.profile.writable) {
-      const normalizedCwd = resolve(branch.cwd);
+      const normalizedCwd = canonicalWritePath(branch.cwd);
       const list = writableByCwd.get(normalizedCwd) ?? [];
       list.push(branch.id);
       writableByCwd.set(normalizedCwd, list);
@@ -151,6 +152,11 @@ export async function joinFanoutBranches<T>(
           deadlineController.abort(new Error(`Fan-out join deadline (${deadlineMs}ms) reached`));
         }, deadlineMs)
       : undefined;
+  if (deadlineMs <= 0) {
+    // A non-positive deadline must time out immediately rather than disabling the timer forever.
+    timedOutFlag = true;
+    deadlineController.abort(new Error("Fan-out join deadline must be positive; timing out immediately"));
+  }
 
   try {
     const settled = await Promise.all(
@@ -195,6 +201,30 @@ export async function joinFanoutBranches<T>(
   } finally {
     if (timer) clearTimeout(timer);
     options.signal?.removeEventListener("abort", onOuterAbort);
+  }
+}
+
+function canonicalWritePath(target: string): string {
+  const absolute = resolve(target);
+  try {
+    return realpathSync(absolute);
+  } catch {
+    // Target does not exist yet: resolve the nearest existing real ancestor so two symlinked
+    // paths pointing at the same not-yet-created directory collapse to one canonical key.
+    let current = absolute;
+    const pending: string[] = [];
+    for (;;) {
+      try {
+        let canonical = realpathSync(current);
+        for (const part of pending) canonical = join(canonical, part);
+        return canonical;
+      } catch {
+        const parent = dirname(current);
+        if (parent === current) return absolute;
+        pending.unshift(basename(current));
+        current = parent;
+      }
+    }
   }
 }
 

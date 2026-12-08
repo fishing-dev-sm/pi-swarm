@@ -1,6 +1,7 @@
-import { createHash } from "node:crypto";
-import { chmod, mkdir, open, readFile, rm, writeFile } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { chmod, link, lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { isMissingError, isRecord, writeFileAtomic } from "./internal-utils.js";
 import type { ProfileResourceSpec } from "./profiles.js";
 import { defaultRuntimeBaseDirectory } from "./runtime-directory.js";
 
@@ -29,6 +30,13 @@ export interface ResourceLeaseManagerOptions {
   pid?: number;
   now?: () => number;
 }
+
+const STALE_CORRUPT_LOCK_AGE_MS = 5_000;
+
+type LockReadState =
+  | { status: "missing" }
+  | { status: "corrupt"; mtimeMs: number }
+  | { status: "valid"; record: ResourceLeaseRecord };
 
 function defaultIsProcessAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -126,62 +134,41 @@ export class ResourceLeaseManager {
 
       const created = await this.tryCreateExclusive(lockPath, record);
       if (created) {
-        const lease: AcquiredResourceLease = {
-          resourceId: spec.id,
-          slot,
-          leaseId: owner.leaseId,
-          lockPath,
-          ...(owner.lineageId ? { lineageId: owner.lineageId } : {}),
-        };
-        this.heldByLeaseId.set(`${owner.leaseId}:${spec.id}:${slot}`, lease);
-        return lease;
+        return this.registerHeldLease(owner, spec.id, slot, lockPath);
       }
 
       // Inspect existing lock: allow smooth handover for same lineageId OR reclaim dead PIDs.
-      const existing = await this.readLock(lockPath);
-      if (!existing) {
-        // Corrupt or vanished between check and read — reclaim and retry once.
-        await rm(lockPath, { force: true }).catch(() => undefined);
+      const lockState = await this.readLockState(lockPath);
+      if (lockState.status === "missing") {
+        // Vanished between check and read — retry exclusive creation without deleting anything.
         if (await this.tryCreateExclusive(lockPath, record)) {
-          const lease: AcquiredResourceLease = {
-            resourceId: spec.id,
-            slot,
-            leaseId: owner.leaseId,
-            lockPath,
-            ...(owner.lineageId ? { lineageId: owner.lineageId } : {}),
-          };
-          this.heldByLeaseId.set(`${owner.leaseId}:${spec.id}:${slot}`, lease);
-          return lease;
+          return this.registerHeldLease(owner, spec.id, slot, lockPath);
         }
         continue;
       }
+      if (lockState.status === "corrupt") {
+        // A freshly created or partially-written lock file may belong to a concurrent contender;
+        // only reclaim corrupt lock files after the grace window elapses.
+        if (this.now() - lockState.mtimeMs >= STALE_CORRUPT_LOCK_AGE_MS) {
+          await rm(lockPath, { force: true }).catch(() => undefined);
+          if (await this.tryCreateExclusive(lockPath, record)) {
+            return this.registerHeldLease(owner, spec.id, slot, lockPath);
+          }
+        }
+        lastHolderDesc = "an active or initializing lock file";
+        continue;
+      }
+      const existing = lockState.record;
 
       if (owner.lineageId && existing.lineageId === owner.lineageId) {
-        await writeFile(lockPath, `${JSON.stringify(record, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-        const lease: AcquiredResourceLease = {
-          resourceId: spec.id,
-          slot,
-          leaseId: owner.leaseId,
-          lockPath,
-          lineageId: owner.lineageId,
-          transferredFrom: existing.leaseId,
-        };
-        this.heldByLeaseId.set(`${owner.leaseId}:${spec.id}:${slot}`, lease);
-        return lease;
+        await this.writeLockAtomically(lockPath, record);
+        return this.registerHeldLease(owner, spec.id, slot, lockPath, existing.leaseId);
       }
 
       if (!this.isProcessAlive(existing.ownerPid)) {
         await rm(lockPath, { force: true }).catch(() => undefined);
         if (await this.tryCreateExclusive(lockPath, record)) {
-          const lease: AcquiredResourceLease = {
-            resourceId: spec.id,
-            slot,
-            leaseId: owner.leaseId,
-            lockPath,
-            ...(owner.lineageId ? { lineageId: owner.lineageId } : {}),
-          };
-          this.heldByLeaseId.set(`${owner.leaseId}:${spec.id}:${slot}`, lease);
-          return lease;
+          return this.registerHeldLease(owner, spec.id, slot, lockPath);
         }
       }
 
@@ -194,57 +181,98 @@ export class ResourceLeaseManager {
     );
   }
 
+  private registerHeldLease(
+    owner: { leaseId: string; lineageId?: string },
+    resourceId: string,
+    slot: number,
+    lockPath: string,
+    transferredFrom?: string,
+  ): AcquiredResourceLease {
+    const lease: AcquiredResourceLease = {
+      resourceId,
+      slot,
+      leaseId: owner.leaseId,
+      lockPath,
+      ...(owner.lineageId ? { lineageId: owner.lineageId } : {}),
+      ...(transferredFrom ? { transferredFrom } : {}),
+    };
+    this.heldByLeaseId.set(`${owner.leaseId}:${resourceId}:${slot}`, lease);
+    return lease;
+  }
+
   private async releaseSingle(lease: AcquiredResourceLease): Promise<void> {
     this.heldByLeaseId.delete(`${lease.leaseId}:${lease.resourceId}:${lease.slot}`);
-    const existing = await this.readLock(lease.lockPath);
-    // Only remove the lock file if it still belongs to this exact leaseId (do not clobber a G2 successor!).
-    if (existing && existing.leaseId !== lease.leaseId) {
+    const lockState = await this.readLockState(lease.lockPath);
+    // Only remove the lock file when it demonstrably still belongs to this exact leaseId;
+    // a missing/unreadable/partially-written record must never clobber another holder's lock.
+    if (lockState.status !== "valid" || lockState.record.leaseId !== lease.leaseId) {
       return;
     }
     await rm(lease.lockPath, { force: true }).catch(() => undefined);
   }
 
+  private async writeLockAtomically(lockPath: string, record: ResourceLeaseRecord): Promise<void> {
+    await writeFileAtomic(lockPath, `${JSON.stringify(record, null, 2)}\n`, {
+      tempPath: `${lockPath}.tmp-${this.pid}-${randomBytes(8).toString("hex")}`,
+    });
+  }
+
   private async tryCreateExclusive(lockPath: string, record: ResourceLeaseRecord): Promise<boolean> {
-    let handle: Awaited<ReturnType<typeof open>> | undefined;
+    const temporary = `${lockPath}.tmp-${this.pid}-${randomBytes(8).toString("hex")}`;
     try {
-      handle = await open(lockPath, "wx", 0o600);
-      await handle.writeFile(`${JSON.stringify(record, null, 2)}\n`, "utf8");
-      await handle.sync();
-      return true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException | undefined)?.code === "EEXIST") {
-        return false;
+      await writeFile(temporary, `${JSON.stringify(record, null, 2)}\n`, {
+        encoding: "utf8",
+        mode: 0o600,
+        flag: "wx",
+      });
+      try {
+        // link() publishes a fully-written inode atomically; EEXIST means the slot is taken.
+        await link(temporary, lockPath);
+        return true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException | undefined)?.code === "EEXIST") {
+          return false;
+        }
+        throw error;
       }
-      throw error;
     } finally {
-      await handle?.close().catch(() => undefined);
+      await rm(temporary, { force: true }).catch(() => undefined);
     }
   }
 
-  private async readLock(lockPath: string): Promise<ResourceLeaseRecord | undefined> {
+  private async readLockState(lockPath: string): Promise<LockReadState> {
+    let info: Awaited<ReturnType<typeof lstat>>;
+    try {
+      info = await lstat(lockPath);
+    } catch (error) {
+      return isMissingError(error) ? { status: "missing" } : { status: "corrupt", mtimeMs: this.now() };
+    }
     try {
       const parsed = JSON.parse(await readFile(lockPath, "utf8")) as unknown;
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-      const rec = parsed as Record<string, unknown>;
+      if (!isRecord(parsed)) return { status: "corrupt", mtimeMs: info.mtimeMs };
+      const rec = parsed;
       if (
         typeof rec.resourceId !== "string" ||
         typeof rec.slot !== "number" ||
         typeof rec.ownerPid !== "number" ||
         typeof rec.leaseId !== "string"
       ) {
-        return undefined;
+        return { status: "corrupt", mtimeMs: info.mtimeMs };
       }
       return {
-        resourceId: rec.resourceId,
-        slot: rec.slot,
-        ownerPid: rec.ownerPid,
-        leaseId: rec.leaseId,
-        ...(typeof rec.lineageId === "string" ? { lineageId: rec.lineageId } : {}),
-        ...(typeof rec.sessionId === "string" ? { sessionId: rec.sessionId } : {}),
-        acquiredAt: typeof rec.acquiredAt === "string" ? rec.acquiredAt : "",
+        status: "valid",
+        record: {
+          resourceId: rec.resourceId,
+          slot: rec.slot,
+          ownerPid: rec.ownerPid,
+          leaseId: rec.leaseId,
+          ...(typeof rec.lineageId === "string" ? { lineageId: rec.lineageId } : {}),
+          ...(typeof rec.sessionId === "string" ? { sessionId: rec.sessionId } : {}),
+          acquiredAt: typeof rec.acquiredAt === "string" ? rec.acquiredAt : "",
+        },
       };
-    } catch {
-      return undefined;
+    } catch (error) {
+      return isMissingError(error) ? { status: "missing" } : { status: "corrupt", mtimeMs: info.mtimeMs };
     }
   }
 }
