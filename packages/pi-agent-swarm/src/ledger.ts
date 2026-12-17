@@ -145,6 +145,8 @@ export type SwarmLedgerEventInput =
   | (SwarmLedgerBaseEvent & {
       event: "run_failed";
       error_class: string;
+      /** Bounded structured error code (e.g. ENOENT, ECONNRESET, delivery_failed); never raw message text. */
+      error_code?: string;
       retryable: boolean;
     })
   | (SwarmLedgerBaseEvent & {

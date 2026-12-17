@@ -964,8 +964,19 @@ describe("Historical bug ledger property-based regression tests (BUG-01..BUG-26)
   });
 
   it("PROP-11: transport endpoint error classification separates dead-endpoint codes from non-dead I/O and generic errors", async () => {
-    const deadCodes = ["ENOENT", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT"] as const;
-    const nonDeadCodes = ["EACCES", "EPERM", "EIO", "EAGAIN", "EMFILE", "EINVAL", "EBUSY", "ENOBUFS"] as const;
+    const deadCodes = ["ENOENT", "ECONNREFUSED"] as const;
+    const nonDeadCodes = [
+      "ECONNRESET",
+      "ETIMEDOUT",
+      "EACCES",
+      "EPERM",
+      "EIO",
+      "EAGAIN",
+      "EMFILE",
+      "EINVAL",
+      "EBUSY",
+      "ENOBUFS",
+    ] as const;
 
     await forAll({ name: "PROP-11", seed: 1111, runs: 80 }, (rng, _run, record) => {
       const deadCode = rng.pick(deadCodes);

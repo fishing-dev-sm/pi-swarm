@@ -3,7 +3,7 @@ import { constants, lstatSync, readdirSync } from "node:fs";
 import { chmod, lstat, open, rm } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { basename, dirname, join, resolve } from "node:path";
-import { abortError, combineSignals, isMissingError, throwIfAborted } from "./internal-utils.js";
+import { abortError, combineSignals, errorMessage, isMissingError, throwIfAborted } from "./internal-utils.js";
 import {
   createSignedEndpointManifest,
   createSignedFrame,
@@ -33,6 +33,7 @@ import {
   type EndpointPaths,
   endpointIdFromManifestName,
   ensureGroupRuntimeDirectory,
+  LEAD_RECORD_FILE,
   MAX_MANIFEST_BYTES,
   MAX_RUNTIME_SCAN_ENTRIES,
   publishManifest,
@@ -47,6 +48,7 @@ import {
   readBoundedHandleUtf8,
   readBoundedUtf8,
   requestFrame,
+  SwarmEndpointError,
   writeFrame,
 } from "./transport-io.js";
 
@@ -166,6 +168,7 @@ export class SwarmTransport {
   private readonly messageDedup = new ReplayWindow(MESSAGE_DEDUP_CAPACITY, MESSAGE_DEDUP_TTL_MS);
   private readonly restoredSeenIds = new Set<string>();
   private readonly manifestCache = new Map<string, CachedManifestEntry>();
+  private readonly legacyNoTaskStatusEndpoints = new Set<string>();
   private readonly senderRateLimiter = new FixedWindowRateLimiter(
     MAX_REQUESTS_PER_MINUTE,
     RATE_WINDOW_MS,
@@ -298,6 +301,12 @@ export class SwarmTransport {
                 endpointId: record.manifest.endpointId,
               });
               await this.removeStaleRecord(record);
+            } else if (error instanceof SwarmEndpointError && error.code === "ETIMEDOUT") {
+              addIssue(issues, {
+                code: "peer_unreachable",
+                sessionId: record.manifest.sessionId,
+                endpointId: record.manifest.endpointId,
+              });
             } else if (!isAbortError(error)) {
               addIssue(issues, {
                 code: "protocol_error",
@@ -370,15 +379,49 @@ export class SwarmTransport {
       candidates.length === 1 ? candidates[0] : await this.resolveUniqueTarget(targetSessionId, candidates, signal);
     if (!record) throw new Error(`Pi Agent Swarm session ${targetSessionId} is unavailable`);
     let response: SignedSwarmFrame;
+    const useLegacyNoTaskStatus =
+      message.taskStatus !== undefined && this.legacyNoTaskStatusEndpoints.has(record.manifest.endpointId);
+    const initialMessage = useLegacyNoTaskStatus ? stripTaskStatus(message) : message;
     try {
       response = await this.request(
         record,
-        { kind: "message", message, ...(authorization ? { kickoffCapability: authorization.kickoffCapability } : {}) },
+        {
+          kind: "message",
+          message: initialMessage,
+          ...(authorization ? { kickoffCapability: authorization.kickoffCapability } : {}),
+        },
         signal,
       );
     } catch (error) {
-      if (isDeadEndpointError(error)) await this.removeStaleRecord(record);
-      throw error;
+      if (
+        !useLegacyNoTaskStatus &&
+        message.taskStatus !== undefined &&
+        error instanceof SwarmEndpointError &&
+        error.code === "ECONNRESET" &&
+        !signal?.aborted &&
+        !this.lifecycle.signal.aborted
+      ) {
+        // Backward compatibility with pre-taskStatus v3 peers: older peers validate exact message keys
+        // and close the socket on the unknown `taskStatus` field. Retry once without `taskStatus`.
+        try {
+          response = await this.request(
+            record,
+            {
+              kind: "message",
+              message: stripTaskStatus(message),
+              ...(authorization ? { kickoffCapability: authorization.kickoffCapability } : {}),
+            },
+            signal,
+          );
+          this.rememberLegacyNoTaskStatusEndpoint(record.manifest.endpointId);
+        } catch (retryError) {
+          if (isDeadEndpointError(retryError)) await this.removeStaleRecord(record);
+          throw retryError;
+        }
+      } else {
+        if (isDeadEndpointError(error)) await this.removeStaleRecord(record);
+        throw error;
+      }
     }
     if (response.payload.kind !== "ack") {
       throw new Error("Pi Agent Swarm peer returned an invalid delivery acknowledgement");
@@ -503,11 +546,32 @@ export class SwarmTransport {
         await this.respond(socket, frame, { kind: "description", peer: this.peer });
         return;
       }
-      if (frame.payload.kind !== "message") throw new Error("Unsupported Pi Agent Swarm request payload");
+      if (frame.payload.kind !== "message") {
+        await this.respond(
+          socket,
+          frame,
+          ackError("rejected", "delivery_failed", "Unsupported Pi Agent Swarm request payload"),
+        );
+        return;
+      }
       const message = frame.payload.message;
-      validateMessageTiming(message, now);
+      try {
+        validateMessageTiming(message, now);
+      } catch (error) {
+        await this.respond(socket, frame, ackError("rejected", "delivery_failed", boundedAckError(error)));
+        return;
+      }
       if (message.fromSessionId !== frame.senderSessionId || message.toSessionId !== this.peer.sessionId) {
-        throw new Error("Pi Agent Swarm message identity does not match its authenticated frame");
+        await this.respond(
+          socket,
+          frame,
+          ackError(
+            "rejected",
+            "delivery_failed",
+            "Pi Agent Swarm message identity does not match its authenticated frame",
+          ),
+        );
+        return;
       }
       // INV-34: Scope message deduplication to (senderSessionId, message.id) to prevent cross-peer collisions.
       const dedupKey = `${frame.senderSessionId}:${message.id}`;
@@ -636,6 +700,7 @@ export class SwarmTransport {
       }
       scannedEntries += 1;
       if (!entry.isFile()) continue;
+      if (entry.name === LEAD_RECORD_FILE) continue;
       const endpointId = endpointIdFromManifestName(entry.name);
       if (!endpointId) {
         if (entry.name.endsWith(".json")) addIssue(issues, { code: "invalid_manifest" });
@@ -780,6 +845,15 @@ export class SwarmTransport {
     }
   }
 
+  private rememberLegacyNoTaskStatusEndpoint(endpointId: string): void {
+    if (this.legacyNoTaskStatusEndpoints.has(endpointId)) return;
+    if (this.legacyNoTaskStatusEndpoints.size >= MAX_DISCOVERY_MANIFESTS) {
+      const oldest = this.legacyNoTaskStatusEndpoints.values().next().value as string | undefined;
+      if (oldest !== undefined) this.legacyNoTaskStatusEndpoints.delete(oldest);
+    }
+    this.legacyNoTaskStatusEndpoints.add(endpointId);
+  }
+
   private assertStarted(): void {
     if (!this.startPromise || !this.paths || this.stopped) {
       throw new Error("Pi Agent Swarm transport is not started");
@@ -796,6 +870,7 @@ export class SwarmTransport {
     this.pendingTasks.clear();
     this.pendingMessageKeys.clear();
     this.manifestCache.clear();
+    this.legacyNoTaskStatusEndpoints.clear();
     this.kickoffPending = false;
     this.inflightDeliveries = 0;
     const paths = this.paths;
@@ -807,6 +882,17 @@ export class SwarmTransport {
 
 function ackError(status: "rejected" | "busy", code: SwarmAckCode, error: string): SwarmAckPayload {
   return { kind: "ack", status, code, error };
+}
+
+function stripTaskStatus(message: SwarmMessage): SwarmMessage {
+  if (message.taskStatus === undefined) return message;
+  const { taskStatus: _omitted, ...legacy } = message;
+  return legacy;
+}
+
+function boundedAckError(error: unknown): string {
+  const text = errorMessage(error).trim() || "Target session rejected the message";
+  return text.length > 500 ? `${text.slice(0, 497)}...` : text;
 }
 
 async function assertEndpointPathsAvailable(paths: EndpointPaths): Promise<void> {

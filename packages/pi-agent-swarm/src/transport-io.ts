@@ -138,13 +138,10 @@ export class SwarmEndpointError extends Error {
 }
 
 export function isDeadEndpointError(error: unknown): boolean {
-  return (
-    error instanceof SwarmEndpointError &&
-    (error.code === "ENOENT" ||
-      error.code === "ECONNREFUSED" ||
-      error.code === "ECONNRESET" ||
-      error.code === "ETIMEDOUT")
-  );
+  // Only ENOENT (socket file missing) and ECONNREFUSED (no listener bound) prove an endpoint is dead.
+  // ECONNRESET means a live listener accepted and closed the connection (e.g. protocol/version mismatch
+  // or overload), and ETIMEDOUT means a slow/busy peer; neither may trigger stale-file deletion.
+  return error instanceof SwarmEndpointError && (error.code === "ENOENT" || error.code === "ECONNREFUSED");
 }
 
 export function assertPositiveDuration(value: number, label: string): void {

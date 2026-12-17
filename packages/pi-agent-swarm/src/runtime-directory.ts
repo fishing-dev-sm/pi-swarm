@@ -9,11 +9,13 @@ export const MAX_UNIX_SOCKET_PATH_BYTES = 103;
 export const MAX_MANIFEST_BYTES = 8 * 1024;
 export const ORPHAN_GRACE_MS = 60_000;
 export const MAX_RUNTIME_SCAN_ENTRIES = 512;
+export const LEAD_RECORD_FILE = "lead.json";
 const SAFE_GROUP_ID = /^[a-f0-9]{32}$/u;
 const SAFE_ENDPOINT_ID = /^[a-f0-9]{24}$/u;
 const SAFE_SOCKET_NAME = /^([a-f0-9]{24})\.sock$/u;
 const SAFE_MANIFEST_NAME = /^([a-f0-9]{24})\.json$/u;
 const SAFE_TEMPORARY_NAME = /^\.([a-f0-9]{24})\.json\.[a-f0-9]{16}\.tmp$/u;
+const SAFE_LEAD_TEMPORARY_NAME = /^lead\.json\.tmp-\d+-[a-f0-9]{16}$/u;
 const SAFE_LAUNCHER_NAME = /^launch-[a-f0-9]{16}\.sh$/u;
 const MAX_VERIFIED_DIR_CACHE = 128;
 
@@ -148,7 +150,7 @@ export async function cleanupStaleRuntimeEntries(directory: string, now = Date.n
       }
       continue;
     }
-    if (SAFE_TEMPORARY_NAME.test(name) || SAFE_LAUNCHER_NAME.test(name)) {
+    if (SAFE_TEMPORARY_NAME.test(name) || SAFE_LEAD_TEMPORARY_NAME.test(name) || SAFE_LAUNCHER_NAME.test(name)) {
       if (await removeStaleOwnedEntry(directory, name, "file", now)) {
         removedTemporaryFiles += 1;
       }

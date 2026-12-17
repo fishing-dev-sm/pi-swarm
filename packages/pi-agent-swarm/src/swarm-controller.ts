@@ -205,7 +205,7 @@ import {
   ReviewerVerdictStore,
   resolveCrossFamilyReviewerModels,
 } from "./reviewer.js";
-import { defaultRuntimeBaseDirectory } from "./runtime-directory.js";
+import { defaultRuntimeBaseDirectory, LEAD_RECORD_FILE } from "./runtime-directory.js";
 import { createInMemorySwarmSettingsRuntime, type SwarmSettingsRuntime } from "./settings.js";
 import {
   createDefaultTerminalPort,
@@ -223,6 +223,7 @@ import {
   SwarmTransport,
   type SwarmTransportOptions,
 } from "./transport.js";
+import { SwarmEndpointError } from "./transport-io.js";
 import {
   classifyWorkerError,
   computeErrorScope,
@@ -2629,9 +2630,9 @@ export class SwarmController {
     if (!directory) return;
     await attempt("Could not remove the dead predecessor lead record after pre-commit failure", async () => {
       try {
-        const raw = JSON.parse(await readFile(join(directory, "lead.json"), "utf8")) as { sessionId?: unknown };
+        const raw = JSON.parse(await readFile(join(directory, LEAD_RECORD_FILE), "utf8")) as { sessionId?: unknown };
         if (raw.sessionId === entry.previousSessionId || raw.sessionId === ctx.sessionManager.getSessionId()) {
-          await rm(join(directory, "lead.json"), { force: true });
+          await rm(join(directory, LEAD_RECORD_FILE), { force: true });
         }
       } catch (error) {
         if (!isMissingError(error)) throw error;
@@ -4775,7 +4776,7 @@ export class SwarmController {
         result,
         `External runtime finished with stopReason=${result.stopReason}.`,
       );
-      await this.send(
+      const { acknowledgement } = await this.send(
         ctx,
         {
           targetSessionId: message.fromSessionId,
@@ -4786,26 +4787,80 @@ export class SwarmController {
         },
         this.controller.signal,
       );
+      if (!acknowledgement.accepted) {
+        const rejectCode = acknowledgement.code ?? "rejected";
+        this.recordLedger(ctx.cwd, {
+          event: "run_failed",
+          ...ledgerBase,
+          error_class: "SwarmDeliveryRejected",
+          error_code: rejectCode,
+          retryable: rejectCode === "target_busy" || rejectCode === "rate_limited",
+        });
+        if (this.isCurrent(owner, ownerGeneration)) {
+          this.notify(
+            ctx,
+            `Swarm worker reply to ${safeTerminalLine(message.fromSessionId)} was rejected [${rejectCode}]: ${safeTerminalLine(acknowledgement.error ?? "unknown reason")}`,
+            "warning",
+          );
+        }
+      }
     } catch (error) {
       if (!this.isCurrent(owner, ownerGeneration)) return;
       const errText = safeError(error);
+      const errorCode = classifyTransportErrorCode(error);
       this.recordLedger(ctx.cwd, {
         event: "run_failed",
         ...ledgerBase,
         error_class: error instanceof Error ? error.name : "ExternalRuntimeError",
+        ...(errorCode ? { error_code: errorCode } : {}),
         retryable: false,
       });
-      await this.send(
-        ctx,
-        {
-          targetSessionId: message.fromSessionId,
-          text: `External runtime turn failed: ${errText}`,
-          mode: "reply",
-          replyTo: message.id,
-          taskStatus: "working",
-        },
-        this.controller.signal,
-      ).catch(() => undefined);
+      try {
+        const { acknowledgement } = await this.send(
+          ctx,
+          {
+            targetSessionId: message.fromSessionId,
+            text: `External runtime turn failed: ${errText}`,
+            mode: "reply",
+            replyTo: message.id,
+            taskStatus: "working",
+          },
+          this.controller.signal,
+        );
+        if (!acknowledgement.accepted) {
+          const rejectCode = acknowledgement.code ?? "rejected";
+          this.recordLedger(ctx.cwd, {
+            event: "run_failed",
+            ...ledgerBase,
+            error_class: "SwarmFallbackReplyFailed",
+            error_code: rejectCode,
+            retryable: false,
+          });
+          if (this.isCurrent(owner, ownerGeneration)) {
+            this.notify(
+              ctx,
+              `Swarm worker could not deliver fallback reply to ${safeTerminalLine(message.fromSessionId)} [${rejectCode}]: ${safeTerminalLine(acknowledgement.error ?? "unknown reason")}`,
+              "warning",
+            );
+          }
+        }
+      } catch (fallbackError) {
+        const fallbackCode = classifyTransportErrorCode(fallbackError);
+        this.recordLedger(ctx.cwd, {
+          event: "run_failed",
+          ...ledgerBase,
+          error_class: "SwarmFallbackReplyFailed",
+          ...(fallbackCode ? { error_code: fallbackCode } : {}),
+          retryable: false,
+        });
+        if (this.isCurrent(owner, ownerGeneration)) {
+          this.notify(
+            ctx,
+            `Swarm worker could not deliver reply to ${safeTerminalLine(message.fromSessionId)}: ${safeError(fallbackError)}`,
+            "warning",
+          );
+        }
+      }
     }
   }
 
@@ -4946,7 +5001,7 @@ export class SwarmController {
       // than a crashed lead's. Re-asserting instead would clobber a lead change
       // made during the reload gap.
       if (!reloading && directory && self && this.leadSessionId === self.sessionId) {
-        await rm(join(directory, "lead.json"), { force: true }).catch(() => undefined);
+        await rm(join(directory, LEAD_RECORD_FILE), { force: true }).catch(() => undefined);
       }
       this.leadSessionId = undefined;
       this.leadRefreshEpoch += 1;
@@ -5018,7 +5073,7 @@ export class SwarmController {
 
   private leadPath(): string | undefined {
     const directory = this.membership?.transport.endpointManifest?.directory;
-    return directory ? join(directory, "lead.json") : undefined;
+    return directory ? join(directory, LEAD_RECORD_FILE) : undefined;
   }
 
   private async republishCommittedLead(): Promise<void> {
@@ -5713,6 +5768,18 @@ function extractReviewTargetTaskId(text: string): string | undefined {
     } catch {
       // The authoritative verdict parser handles non-JSON reviewer prose.
     }
+  }
+  return undefined;
+}
+
+function classifyTransportErrorCode(error: unknown): string | undefined {
+  if (error instanceof SwarmEndpointError) return error.code;
+  if (error instanceof Error) {
+    if (error.name === "AbortError") return "aborted";
+    if (/is unavailable$/u.test(error.message)) return "session_unavailable";
+    if (/is too large$/u.test(error.message)) return "message_too_large";
+    if (/is not connected$/u.test(error.message)) return "not_connected";
+    if (/conflicting live endpoints$/u.test(error.message)) return "identity_conflict";
   }
   return undefined;
 }
