@@ -223,21 +223,60 @@ export function inferModelFamily(modelRef: string): string {
 export interface ReviewerModelCandidate {
   ref: string;
   sawQuota?: boolean;
+  unavailableReason?: string;
+  localFree?: boolean;
+  engine?: "pi" | "agy";
+  provider?: string;
+}
+
+export interface SuggestReviewerModelsOptions {
+  leaderModelRef?: string;
+}
+
+export interface ReviewerModelSuggestion {
+  models: string[];
+  fallbackToLeaderModel: boolean;
+}
+
+const WEAK_REVIEWER_MODEL_TOKEN_RE =
+  /(?:^|[-_/.:])(?:mini|nano|lite|low|flash|haiku|tiny|small|micro|instant|fast)(?:$|[-_/.:])/iu;
+
+export function isReviewerCandidateUnavailable(
+  candidate: Pick<ReviewerModelCandidate, "sawQuota" | "unavailableReason">,
+): boolean {
+  return Boolean(candidate.sawQuota) || Boolean(candidate.unavailableReason);
+}
+
+export function isWeakOrDowngradedReviewerModel(
+  candidate: Pick<ReviewerModelCandidate, "ref" | "localFree" | "provider">,
+): boolean {
+  if (candidate.localFree === true) return true;
+  const provider = (candidate.provider ?? extractProviderFromModelRef(candidate.ref) ?? "").toLowerCase();
+  if (provider && (provider.includes("local") || provider.includes("ollama") || provider.includes("llama"))) {
+    return true;
+  }
+  const modelId = extractModelIdFromRef(candidate.ref);
+  return WEAK_REVIEWER_MODEL_TOKEN_RE.test(modelId);
 }
 
 /**
- * Picks up to 2 real concrete models from a different model family than the implementer,
- * excluding recently quota-exhausted models. Never invents nonexistent model names.
+ * Uncompromising reviewer model selection:
+ * 1. Pick up to 2 concrete strong models from different model families than the implementer,
+ *    excluding unavailable (quota/auth) and weak/lightweight/localFree models.
+ * 2. If all cross-family strong models are exhausted/unavailable, NEVER downgrade to weak/local
+ *    models; instead fall back to the leader's own strong model (if supplied and available).
  */
-export function suggestCrossFamilyReviewerModels(
+export function resolveCrossFamilyReviewerModels(
   implementerModelRef: string | undefined,
   candidates: readonly ReviewerModelCandidate[],
-): string[] {
+  options: SuggestReviewerModelsOptions = {},
+): ReviewerModelSuggestion {
   const implFamily = implementerModelRef ? inferModelFamily(implementerModelRef) : "";
   const seenFamilies = new Set<string>();
   const picked: string[] = [];
   for (const candidate of candidates) {
-    if (candidate.sawQuota) continue;
+    if (isReviewerCandidateUnavailable(candidate)) continue;
+    if (isWeakOrDowngradedReviewerModel(candidate)) continue;
     const family = inferModelFamily(candidate.ref);
     if (implFamily && family === implFamily) continue;
     if (seenFamilies.has(family)) continue;
@@ -245,7 +284,39 @@ export function suggestCrossFamilyReviewerModels(
     picked.push(candidate.ref);
     if (picked.length >= 2) break;
   }
-  return picked;
+  if (picked.length > 0) {
+    return { models: picked, fallbackToLeaderModel: false };
+  }
+
+  const rawLeaderRef = options.leaderModelRef?.trim();
+  if (!rawLeaderRef || rawLeaderRef === "unknown") {
+    return { models: [], fallbackToLeaderModel: false };
+  }
+  const matchedLeader = candidates.find((candidate) => modelRefsMatch(candidate.ref, rawLeaderRef));
+  if (matchedLeader) {
+    if (isReviewerCandidateUnavailable(matchedLeader) || isWeakOrDowngradedReviewerModel(matchedLeader)) {
+      return { models: [], fallbackToLeaderModel: false };
+    }
+    return { models: [matchedLeader.ref], fallbackToLeaderModel: true };
+  }
+  if (isWeakOrDowngradedReviewerModel({ ref: rawLeaderRef })) {
+    return { models: [], fallbackToLeaderModel: false };
+  }
+  return { models: [rawLeaderRef], fallbackToLeaderModel: true };
+}
+
+/**
+ * Picks up to 2 real concrete strong models from a different model family than the implementer,
+ * excluding recently quota-exhausted, auth-failed, and weak/downgraded models. When all cross-family
+ * strong models are exhausted and `options.leaderModelRef` is provided and available, falls back to
+ * `[leaderModelRef]` instead of downgrading to a weak model.
+ */
+export function suggestCrossFamilyReviewerModels(
+  implementerModelRef: string | undefined,
+  candidates: readonly ReviewerModelCandidate[],
+  options?: SuggestReviewerModelsOptions,
+): string[] {
+  return resolveCrossFamilyReviewerModels(implementerModelRef, candidates, options).models;
 }
 
 export function formatReviewGovernanceReminder(params: {
@@ -256,11 +327,9 @@ export function formatReviewGovernanceReminder(params: {
   implementerProfile?: string;
   recommendedReviewerProfile?: string;
   suggestedReviewerModels: readonly string[];
+  fallbackToLeaderModel?: boolean;
 }): string {
-  const modelHint =
-    params.suggestedReviewerModels.length > 0
-      ? ` Recommended cross-family reviewer model(s): ${params.suggestedReviewerModels.join(" or ")}.`
-      : "";
+  const modelHint = formatReviewerModelHint(params.suggestedReviewerModels, params.fallbackToLeaderModel);
   if (params.recommendedReviewerProfile) {
     const profileTag = params.implementerProfile ? ` (profile="${params.implementerProfile}")` : "";
     const avoidDesignNote = params.implementerProfile
@@ -307,9 +376,46 @@ export function formatReviewerMissingVerdictNotice(params: {
   reviewerName: string;
   taskId: string;
   interruptedSignal?: string;
+  suggestedReviewerModels?: readonly string[];
+  fallbackToLeaderModel?: boolean;
 }): string {
   const interruptText = params.interruptedSignal ? ` Interruption signal detected: ${params.interruptedSignal}.` : "";
-  return `\n\n[Swarm Governance — Reviewer Turn Ended Without Valid Verdict] Reviewer ${params.reviewerName} (task "${params.taskId}") finished its turn without emitting a valid protocol JSON verdict and is now idle (it will NOT produce further output on its own).${interruptText} Do not wait passively: inspect the reply/error above, then send a follow-up via swarm_bus/session_bus to resume it or spawn a replacement reviewer.`;
+  const modelHint = formatReviewerModelHint(params.suggestedReviewerModels ?? [], params.fallbackToLeaderModel);
+  return `\n\n[Swarm Governance — Reviewer Turn Ended Without Valid Verdict] Reviewer ${params.reviewerName} (task "${params.taskId}") finished its turn without emitting a valid protocol JSON verdict and is now idle (it will NOT produce further output on its own).${interruptText} Do not wait passively: inspect the reply/error above, then send a follow-up via swarm_bus/session_bus to resume it or spawn a replacement reviewer.${modelHint}`;
+}
+
+function formatReviewerModelHint(suggestedReviewerModels: readonly string[], fallbackToLeaderModel?: boolean): string {
+  if (suggestedReviewerModels.length === 0) return "";
+  if (fallbackToLeaderModel) {
+    return ` All cross-family strong reviewer models are exhausted/unavailable; do NOT downgrade to weak/mini/flash/local models — fall back to the leader's own strong model (${suggestedReviewerModels.join(" or ")}) for independent read-only review.`;
+  }
+  return ` Recommended cross-family strong reviewer model(s): ${suggestedReviewerModels.join(" or ")}.`;
+}
+
+function extractProviderFromModelRef(ref: string): string | undefined {
+  const trimmed = ref.trim();
+  if (trimmed.startsWith("agy:")) return undefined;
+  const withoutPi = trimmed.startsWith("pi:") ? trimmed.slice("pi:".length) : trimmed;
+  const slash = withoutPi.indexOf("/");
+  return slash > 0 ? withoutPi.slice(0, slash) : undefined;
+}
+
+function extractModelIdFromRef(ref: string): string {
+  const trimmed = ref.trim();
+  if (trimmed.startsWith("agy:")) return trimmed.slice("agy:".length);
+  const withoutPi = trimmed.startsWith("pi:") ? trimmed.slice("pi:".length) : trimmed;
+  const slash = withoutPi.indexOf("/");
+  return slash >= 0 ? withoutPi.slice(slash + 1) : withoutPi;
+}
+
+function modelRefsMatch(a: string, b: string): boolean {
+  const norm = (value: string): string => {
+    const trimmed = value.trim().toLowerCase();
+    if (trimmed.startsWith("pi:") || trimmed.startsWith("agy:")) return trimmed;
+    if (trimmed.includes("/")) return `pi:${trimmed}`;
+    return trimmed;
+  };
+  return norm(a) === norm(b);
 }
 
 function stringList(value: unknown, field: string): string[] {

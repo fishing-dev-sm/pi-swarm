@@ -1,7 +1,12 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type {
+  BeforeAgentStartEvent,
+  ExtensionAPI,
+  ExtensionCommandContext,
+  ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EXTERNAL_RUNTIME_EVENT, type ExternalRuntimeEventPayload } from "../src/external-runtime.js";
 import {
@@ -513,6 +518,152 @@ describe("leader runtime budget override & expansion E2E", () => {
     const lineage = await readLeaderLineage(cwd, lineageId);
     expect(lineage.policy.maxReplacements).toBe(10);
     expect(lineage.state).toBe("replacing");
+
+    await harness.controller.sessionShutdown({ reason: "quit" }, harness.ctx);
+  });
+
+  it("E2E-6: auto mode at exhausted G6/6 high-water notifies user and prompts leader to request budget expansion once without tripping autoFailures", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "pi-swarm-budget-exhausted-auto-"));
+    tempDirs.push(cwd);
+    const harness = createLeaderHarness({ cwd, maxReplacements: 5, mode: "auto" });
+    // High-water context usage (>= 75%) bypasses cooldown and demands leader rotation
+    harness.ctx.getContextUsage = () => ({ tokens: 105_000, contextWindow: 131_072, percent: 80.1 });
+    const lineageId = await seedExhaustedG6Lineage(cwd, harness.sessionId, 5);
+    await harness.controller.sessionStart({ reason: "startup" }, harness.ctx);
+
+    await harness.controller.leaderRuntime.agentSettled(harness.ctx, false);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    // 1. UI warning tells the user the cap is reached and how to override
+    expect(
+      harness.notifications.some(
+        (n) => n.level === "warning" && /G6\/6/.test(n.message) && /\/swarm handoff --override/.test(n.message),
+      ),
+    ).toBe(true);
+
+    // 2. Leader receives an escalation prompt instructing it to ask the user for authorization (never auto-expand)
+    expect(harness.sentMessages).toHaveLength(1);
+    const prompt = harness.sentMessages[0]?.message.content ?? "";
+    expect(prompt).toMatch(/G6\/6/);
+    expect(prompt).toMatch(/session_bus.*leader_budget|leader_budget/s);
+    expect(prompt).toMatch(/leader_handoff/);
+    expect(prompt).toMatch(/user authorization|ask the user/i);
+
+    // 3. Subsequent settled turn (leader answered user instead of calling leader_handoff) must NOT increment autoFailures or duplicate notice
+    const noticeCountBefore = harness.notifications.length;
+    await harness.controller.leaderRuntime.agentSettled(harness.ctx, false);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(harness.sentMessages).toHaveLength(1);
+    expect(harness.notifications).toHaveLength(noticeCountBefore);
+    const afterFirst = await readLeaderLineage(cwd, lineageId);
+    expect(afterFirst.autoFailures ?? 0).toBe(0);
+    expect(afterFirst.autoCircuitOpen).toBe(false);
+
+    // 4. After user authorizes expansion (G6/6 -> G6/7), normal recycling resumes and budget exhaustion state clears
+    await harness.controller.manageLeaderBudget(harness.ctx, {
+      budgetAction: "expand",
+      addGenerations: 1,
+      reason: "User approved +1 generation so the leader can rotate cleanly.",
+    });
+    expect(await harness.controller.leaderRuntime.canRecycleLeader(harness.ctx)).toBe(true);
+
+    await harness.controller.sessionShutdown({ reason: "quit" }, harness.ctx);
+  });
+
+  it("E2E-7: auto mode at exhausted G6/6 post-timeout notifies external direct leader (agy) with swarm_bus/swarm_leader_handoff", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "pi-swarm-budget-exhausted-timeout-"));
+    tempDirs.push(cwd);
+    const harness = createLeaderHarness({ cwd, maxReplacements: 5, mode: "auto" });
+    // Low context pressure, so only post-timeout handoff pending triggers the check
+    harness.ctx.getContextUsage = () => ({ tokens: 20_000, contextWindow: 1_048_576, percent: 1.9 });
+    const lineageId = await seedExhaustedG6Lineage(cwd, harness.sessionId, 5);
+    await harness.controller.sessionStart({ reason: "startup" }, harness.ctx);
+
+    // Simulate active external direct runtime (agy) + pending post-timeout handoff
+    harness.bus.emit(EXTERNAL_RUNTIME_EVENT, {
+      type: "direct_state",
+      runtimeId: "agy",
+      sessionId: harness.sessionId,
+      active: true,
+      model: "gemini-4-neon-high",
+      busy: false,
+      pendingCount: 0,
+    });
+    harness.bus.emit(EXTERNAL_RUNTIME_EVENT, {
+      type: "context_usage",
+      runtimeId: "agy",
+      sessionId: harness.sessionId,
+      usedTokens: 25_000,
+      contextWindow: 1_048_576,
+      completedTurns: 2,
+      compactionCount: 0,
+    });
+    (harness.controller as unknown as { postTimeoutHandoffRequired: boolean }).postTimeoutHandoffRequired = true;
+
+    await harness.controller.leaderRuntime.agentSettled(harness.ctx, false);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const directPrompt = harness.emittedExternal.find(
+      (evt) => evt.type === "direct_deliver" && evt.source === "leader_advisory",
+    );
+    expect(directPrompt).toBeDefined();
+    if (directPrompt?.type === "direct_deliver") {
+      expect(directPrompt.prompt).toMatch(/G6\/6/);
+      expect(directPrompt.prompt).toMatch(/mission countdown expired/i);
+      expect(directPrompt.prompt).toMatch(/swarm_bus/);
+      expect(directPrompt.prompt).toMatch(/swarm_leader_handoff/);
+    }
+    expect(
+      harness.notifications.some(
+        (n) => n.level === "warning" && /G6\/6/.test(n.message) && /\/swarm handoff --override/.test(n.message),
+      ),
+    ).toBe(true);
+
+    // Idempotent on repeat settled turn and does not trip autoFailures
+    await harness.controller.leaderRuntime.agentSettled(harness.ctx, false);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const directPrompts = harness.emittedExternal.filter(
+      (evt) => evt.type === "direct_deliver" && evt.source === "leader_advisory",
+    );
+    expect(directPrompts).toHaveLength(1);
+    const persisted = await readLeaderLineage(cwd, lineageId);
+    expect(persisted.autoFailures ?? 0).toBe(0);
+
+    await harness.controller.sessionShutdown({ reason: "quit" }, harness.ctx);
+  });
+
+  it("E2E-8: ask mode at exhausted G6/6 emits one-shot tail advisory under high-water pressure and stays silent when below thresholds", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "pi-swarm-budget-exhausted-ask-"));
+    tempDirs.push(cwd);
+    const harness = createLeaderHarness({ cwd, maxReplacements: 5, mode: "ask" });
+    await seedExhaustedG6Lineage(cwd, harness.sessionId, 5);
+    await harness.controller.sessionStart({ reason: "startup" }, harness.ctx);
+
+    // Below threshold: must NOT emit spurious budget-exhausted advisory
+    harness.ctx.getContextUsage = () => ({ tokens: 12_000, contextWindow: 131_072, percent: 9.1 });
+    const silent = await harness.controller.leaderRuntime.beforeAgentStart(
+      { type: "before_agent_start", prompt: "continue", systemPrompt: "" } as BeforeAgentStartEvent,
+      harness.ctx,
+    );
+    expect(silent).toBeUndefined();
+    expect(harness.notifications.some((n) => /G6\/6/.test(n.message))).toBe(false);
+
+    // High-water pressure: emits one-shot tail advisory + UI warning
+    harness.ctx.getContextUsage = () => ({ tokens: 105_000, contextWindow: 131_072, percent: 80.1 });
+    const first = await harness.controller.leaderRuntime.beforeAgentStart(
+      { type: "before_agent_start", prompt: "continue", systemPrompt: "" } as BeforeAgentStartEvent,
+      harness.ctx,
+    );
+    expect(first?.message?.content).toMatch(/G6\/6/);
+    expect(first?.message?.content).toMatch(/leader_budget/);
+    expect(harness.notifications.some((n) => n.level === "warning" && /G6\/6/.test(n.message))).toBe(true);
+
+    // Repeat call in same generation/cap is idempotent (no spam)
+    const second = await harness.controller.leaderRuntime.beforeAgentStart(
+      { type: "before_agent_start", prompt: "next", systemPrompt: "" } as BeforeAgentStartEvent,
+      harness.ctx,
+    );
+    expect(second).toBeUndefined();
 
     await harness.controller.sessionShutdown({ reason: "quit" }, harness.ctx);
   });

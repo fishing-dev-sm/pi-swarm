@@ -69,6 +69,88 @@ describe("Phase 4 (S4) Isolation + Resource Lease + Pre-flight Probe E2E", () =>
     await liveOwner.releaseAllOwned();
   });
 
+  it("reclaims leases when the bound workerPid dies even if the leader ownerPid stays alive, protects live workers across leader exit/handoff, prevents stale bindWorker overwrites, and supports successor releaseBySessionId", async () => {
+    const baseDir = await makeTempDir("pi-swarm-lease-lifecycle-e2e-");
+    const guiSpec: ProfileResourceSpec = { id: "gui:lceda", concurrency: 1 };
+
+    const leaderPid = 40_001;
+    const workerPid = 40_002;
+    const otherLeaderPid = 50_001;
+    const alivePids = new Set<number>([leaderPid, workerPid, otherLeaderPid]);
+
+    const leaderA = new ResourceLeaseManager({
+      baseDirectory: baseDir,
+      pid: leaderPid,
+      isProcessAlive: (pid) => alivePids.has(pid),
+    });
+    const leaderB = new ResourceLeaseManager({
+      baseDirectory: baseDir,
+      pid: otherLeaderPid,
+      isProcessAlive: (pid) => alivePids.has(pid),
+    });
+
+    // 1. Leader A acquires lease and binds the real worker PID + metadata.
+    const leasesA = await leaderA.acquireAll([guiSpec], { leaseId: "launch_w1", lineageId: "lin_a" });
+    await leaderA.bindWorker(leasesA, {
+      workerPid,
+      sessionId: "sess_worker_1",
+      workerName: "pcb-router",
+      workerCwd: "/tmp/project-alpha",
+    });
+
+    // 2. While workerPid is alive, another leader is blocked with rich holder context.
+    await expect(leaderB.acquireAll([guiSpec], { leaseId: "launch_other" })).rejects.toThrow(
+      /worker="pcb-router".*workerPid=40002.*cwd=\/tmp\/project-alpha/u,
+    );
+
+    // 3. Even if Leader A exits (or hands off), a STILL-ALIVE workerPid MUST remain protected.
+    alivePids.delete(leaderPid);
+    await expect(leaderB.acquireAll([guiSpec], { leaseId: "launch_other_2" })).rejects.toBeInstanceOf(
+      ResourceLeaseConflictError,
+    );
+
+    // 4. Successor leader (without in-memory leases array) can release cleanly by sessionId.
+    const successorLeader = new ResourceLeaseManager({
+      baseDirectory: baseDir,
+      pid: 40_099,
+      isProcessAlive: (pid) => alivePids.has(pid),
+    });
+    const releasedCount = await successorLeader.releaseBySessionId("sess_worker_1");
+    expect(releasedCount).toBe(1);
+
+    // 5. Re-acquire + bind, then kill ONLY workerPid while Leader stays alive:
+    //    Leader B must immediately self-heal and reclaim without waiting for Leader to exit.
+    alivePids.add(leaderPid);
+    const leasesA2 = await leaderA.acquireAll([guiSpec], { leaseId: "launch_w2", lineageId: "lin_a2" });
+    await leaderA.bindWorker(leasesA2, {
+      workerPid,
+      sessionId: "sess_worker_2",
+      workerName: "pcb-router-2",
+      workerCwd: "/tmp/project-beta",
+    });
+    alivePids.delete(workerPid);
+    const reclaimedByB = await leaderB.acquireAll([guiSpec], { leaseId: "launch_b_reclaimed" });
+    expect(reclaimedByB).toHaveLength(1);
+
+    // 6. A stale bindWorker call from an outdated leaseId MUST NOT clobber Leader B's active lease.
+    await leaderA.bindWorker(leasesA2, {
+      workerPid: 40_003,
+      sessionId: "sess_stale",
+      workerName: "stale-worker",
+      workerCwd: "/tmp/stale",
+    });
+    const lockPath = reclaimedByB[0]?.lockPath;
+    expect(lockPath).toBeTruthy();
+    const lockRaw = JSON.parse(await readFile(lockPath as string, "utf8")) as {
+      leaseId: string;
+      sessionId?: string;
+    };
+    expect(lockRaw.leaseId).toBe("launch_b_reclaimed");
+    expect(lockRaw.sessionId).toBeUndefined();
+
+    await leaderB.releaseAllOwned();
+  });
+
   it("passes live TCP/command pre-flight probes and fails fast on closed TCP port", async () => {
     const server = createServer();
     await new Promise<void>((resolvePromise) => server.listen(0, "127.0.0.1", () => resolvePromise()));

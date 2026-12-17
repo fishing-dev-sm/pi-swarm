@@ -121,6 +121,26 @@ export class ExternalTerminalAdapter {
     }
     return { terminalId: pid ? String(pid) : "unknown", version: binary };
   }
+
+  async closeSplit(terminalId: string): Promise<void> {
+    if (!/^[1-9]\d*$/u.test(terminalId)) return;
+    const pid = Number(terminalId);
+    if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) return;
+    if (process.platform !== "win32") {
+      try {
+        process.kill(-pid, "SIGTERM");
+        return;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | null)?.code;
+        if (code !== "ESRCH" && code !== "EPERM") return;
+      }
+    }
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {
+      // Best-effort cleanup: ignore already-exited or inaccessible processes.
+    }
+  }
 }
 
 function validateSpawnOptions(options: SpawnExternalWindowOptions): void {

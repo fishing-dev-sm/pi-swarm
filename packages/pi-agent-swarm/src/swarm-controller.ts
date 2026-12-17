@@ -10,6 +10,7 @@ import type {
   CacheWarmingDecisionEventResult,
   ExtensionAPI,
   ExtensionContext,
+  MessageEndEvent,
   SessionShutdownEvent,
   SessionStartEvent,
   ToolCallEvent,
@@ -100,13 +101,11 @@ import {
 } from "./leader-guard.js";
 import type { LeaderHandoffBridgeEntry } from "./leader-handoff-bridge.js";
 import {
-  findLeaderLineage,
   type LeaderBudgetOverrideInput,
   type LeaderBudgetOverrideRecord,
   type LeaderBudgetOverrideSource,
   type LeaderHandoffContent,
   type LeaderMaxReplacements,
-  mergeLeaderMaxReplacements,
   readLeaderLineage,
 } from "./leader-recycling.js";
 import {
@@ -149,8 +148,12 @@ import {
   buildModelCatalog,
   type ExternalRuntimeSnapshot,
   formatModelCatalogSummary,
+  type ModelAvailabilityState,
   type ModelCatalogSnapshot,
+  type ModelTransientWarningRecord,
+  type ModelUnavailableRecord,
   type ParsedModelRef,
+  parseModelRef,
   validateAndResolveModelRef,
 } from "./model-catalog.js";
 import { loadProjectOrgConfig, type SwarmOrgConfig } from "./org.js";
@@ -200,7 +203,7 @@ import {
   parseReviewerVerdict,
   type RecordedReviewerVerdict,
   ReviewerVerdictStore,
-  suggestCrossFamilyReviewerModels,
+  resolveCrossFamilyReviewerModels,
 } from "./reviewer.js";
 import { defaultRuntimeBaseDirectory } from "./runtime-directory.js";
 import { createInMemorySwarmSettingsRuntime, type SwarmSettingsRuntime } from "./settings.js";
@@ -220,6 +223,17 @@ import {
   SwarmTransport,
   type SwarmTransportOptions,
 } from "./transport.js";
+import {
+  classifyWorkerError,
+  computeErrorScope,
+  formatWorkerDisappearanceAlert,
+  formatWorkerErrorSignal,
+  isUrgentWorkerSignal,
+  normalizeModelRefForSignal,
+  parseSwarmErrorSignal,
+  readWorkerExitDiagnostic,
+  type WorkerErrorCategory,
+} from "./worker-error.js";
 import { type ProvisionedWorktree, provisionTaskWorktree } from "./worktree.js";
 
 const STATUS_KEY = "swarm";
@@ -232,6 +246,9 @@ const LEADER_VERTICAL_CAPABILITIES_CUSTOM_TYPE = "pi-agent-swarm:vertical-capabi
 const DEFAULT_LAUNCH_TIMEOUT_MS = 15_000;
 const DEFAULT_POLL_INTERVAL_MS = 100;
 const RELOAD_HANDOFF_TTL_MS = 30_000;
+const DEFAULT_CHILD_HEALTH_CHECK_INTERVAL_MS = 2_500;
+const DEFAULT_CHILD_CRASH_GRACE_MS = 3_000;
+const TRANSIENT_WARNING_TTL_MS = 5 * 60_000;
 
 type ClosedMissionRecord = SwarmMissionRecord & {
   state: "completed" | "auto_completed" | "closed_by_handoff";
@@ -281,6 +298,10 @@ export interface SwarmControllerDependencies {
   randomId(prefix: string): string;
   sleep(milliseconds: number, signal?: AbortSignal): Promise<void>;
   launchTimeoutMs: number;
+  /** Interval for leader-side active child liveness polling (defaults to 2,500 ms). */
+  childHealthCheckIntervalMs?: number;
+  /** Post-spawn grace period before treating a missing child as crashed/disconnected (defaults to 3,000 ms). */
+  childCrashGraceMs?: number;
   environment: NodeJS.ProcessEnv;
   /** Visible terminal columns, or undefined when not attached to a TTY. */
   terminalColumns?(): number | undefined;
@@ -480,12 +501,34 @@ export class SwarmController {
   private readonly externalAutoNameMessages: string[] = [];
   private unsubscribeExternalTurn: (() => void) | undefined;
   private leadWatcher: ReturnType<typeof setInterval> | undefined;
+  private childHealthWatcher: ReturnType<typeof setInterval> | undefined;
+  private childHealthCheckInFlight = false;
   private readonly resizeListener = () => this.onTerminalResize();
   private resizeWatching = false;
   private readonly pendingKickoffIds = new Set<string>();
   private readonly pendingKickoffOwners = new Map<string, string>();
   private externalWorkerTurnQueue: Promise<void> = Promise.resolve();
   private lastExternalWorkerMessageId: string | undefined;
+  private lastNativeWorkerMessageId: string | undefined;
+  private gracefulShutdownRequested = false;
+  private sendingInternalInterruptReport = false;
+  private readonly inFlightNativeInterruptKeys = new Set<string>();
+  private readonly reportedNativeInterruptKeys = new Set<string>();
+  private nativeWorkerTurnState: {
+    turnSeq: number;
+    sawAssistantMessage: boolean;
+    lastAssistantStopReason?: string;
+    lastAssistantErrorMessage?: string;
+    lastAssistantModelRef?: string;
+    lastAssistantProvider?: string;
+    lastAssistantMessageFingerprint?: string;
+    repliedToLeadInTurn: boolean;
+    reportedInterruptKey?: string;
+  } = {
+    turnSeq: 0,
+    sawAssistantMessage: false,
+    repliedToLeadInTurn: false,
+  };
   private readonly ledger: SwarmLedger;
   private readonly budgetTracker: SwarmBudgetTracker;
   private readonly cacheWarmingPolicy = new SwarmCacheWarmingPolicy();
@@ -495,6 +538,9 @@ export class SwarmController {
   private readonly verdictStore = new ReviewerVerdictStore();
   private readonly externalRuntimes = new Map<string, ExternalRuntimeSnapshot>();
   private readonly quotaSeenByModel = new Map<string, number>();
+  private readonly unavailableByModel = new Map<string, ModelUnavailableRecord>();
+  private readonly unavailableByProvider = new Map<string, ModelUnavailableRecord>();
+  private readonly transientWarningByModel = new Map<string, ModelTransientWarningRecord>();
   private activeDirectRuntime: ExternalDirectState | undefined;
   private externalLeaderUsage: ExternalContextUsageReport | undefined;
   private readonly pendingReviewTasks = new Map<string, ReloadPendingReviewTask>();
@@ -520,6 +566,8 @@ export class SwarmController {
     string,
     {
       taskId: string;
+      launchId?: string;
+      name?: string;
       role: SwarmLedgerRole;
       profile: string;
       engine: SwarmEngineKind;
@@ -530,6 +578,7 @@ export class SwarmController {
       leases?: AcquiredResourceLease[];
       worktree?: ProvisionedWorktree;
       terminated?: boolean;
+      repliedNormally?: boolean;
     }
   >();
   private relayChain: Promise<void> = Promise.resolve();
@@ -760,6 +809,17 @@ export class SwarmController {
     this.pendingKickoffOwners.clear();
     this.externalWorkerTurnQueue = Promise.resolve();
     this.lastExternalWorkerMessageId = undefined;
+    this.lastNativeWorkerMessageId = undefined;
+    this.gracefulShutdownRequested = false;
+    this.sendingInternalInterruptReport = false;
+    this.inFlightNativeInterruptKeys.clear();
+    this.reportedNativeInterruptKeys.clear();
+    this.nativeWorkerTurnState = {
+      turnSeq: 0,
+      sawAssistantMessage: false,
+      repliedToLeadInTurn: false,
+    };
+    this.childHealthCheckInFlight = false;
     this.verdictStore.clear();
     this.budgetTracker.clear();
     this.cacheWarmingPolicy.resetWaitWindow();
@@ -786,6 +846,7 @@ export class SwarmController {
     this.recyclingChain = Promise.resolve();
     this.successorLaunches.clear();
     this.startLeadWatcher();
+    this.startChildHealthWatcher();
     this.startResizeWatcher();
     this.startExternalTurnSubscription(ctx.sessionManager, this.generation);
     this.externalRuntime.start(ctx.sessionManager.getSessionId());
@@ -937,6 +998,7 @@ export class SwarmController {
   async sessionShutdown(event: Pick<SessionShutdownEvent, "reason">, ctx: ExtensionContext): Promise<void> {
     if (ctx.sessionManager !== this.activeSessionManager) return;
     this.stopLeadWatcher();
+    this.stopChildHealthWatcher();
     this.stopResizeWatcher();
     this.stopMissionTimers();
     // Pi emits session_shutdown for /reload and dispose() without aborting a running turn, so the
@@ -973,9 +1035,9 @@ export class SwarmController {
         expiresAt: this.deps.now() + RELOAD_HANDOFF_TTL_MS,
       });
     }
+    const preservingLead =
+      event.reason === "reload" || (event.reason === "new" && this.leaderRuntime.isLeaderReplacementShutdown());
     try {
-      const preservingLead =
-        event.reason === "reload" || (event.reason === "new" && this.leaderRuntime.isLeaderReplacementShutdown());
       await this.cleanupActive(preservingLead);
     } finally {
       if (!(event.reason === "new" && this.leaderRuntime.isLeaderReplacementShutdown())) {
@@ -988,7 +1050,9 @@ export class SwarmController {
       }
       this.externalRuntime.stop();
       await this.leadMcpBridge.stop().catch(() => undefined);
-      await this.resourceLeases.releaseAllOwned().catch(() => undefined);
+      if (!preservingLead) {
+        await this.resourceLeases.releaseAllOwned().catch(() => undefined);
+      }
       await this.ledger.flush();
       await this.settings.flush();
     }
@@ -1008,12 +1072,14 @@ export class SwarmController {
     failedModel: string,
     reason: "quota_exhausted" | "repeated_failure" | "stalled",
   ): CrossModelHandoffRecommendation {
-    const models = buildModelCatalog(ctx, this.externalRuntimes, this.quotaSeenByModel);
+    const models = this.buildCurrentModelCatalog(ctx);
     return this.budgetTracker.recommendCrossModelHandoff({
       taskId,
       failedModel,
       reason,
-      availableConcreteModels: models.entries.map((e) => e.modelRef),
+      availableConcreteModels: models.entries
+        .filter((e) => !e.sawQuota && !e.sawAuthError && !e.unavailableReason)
+        .map((e) => e.modelRef),
     });
   }
 
@@ -1275,7 +1341,83 @@ export class SwarmController {
   }
 
   noteModelQuota(modelRef: string): void {
-    this.quotaSeenByModel.set(modelRef, this.deps.now());
+    this.applyModelCircuitBreaker("quota_exhausted", modelRef);
+  }
+
+  private getModelAvailabilityState(): ModelAvailabilityState {
+    const now = this.deps.now();
+    const activeTransient = new Map<string, ModelTransientWarningRecord>();
+    for (const [modelRef, record] of this.transientWarningByModel.entries()) {
+      if (now - record.at <= TRANSIENT_WARNING_TTL_MS) {
+        activeTransient.set(modelRef, record);
+      } else {
+        this.transientWarningByModel.delete(modelRef);
+      }
+    }
+    return {
+      unavailableByModel: this.unavailableByModel,
+      unavailableByProvider: this.unavailableByProvider,
+      transientWarningByModel: activeTransient,
+    };
+  }
+
+  private buildCurrentModelCatalog(ctx: ExtensionContext): ModelCatalogSnapshot {
+    return buildModelCatalog(ctx, this.externalRuntimes, this.quotaSeenByModel, this.getModelAvailabilityState());
+  }
+
+  private applyModelCircuitBreaker(
+    category: WorkerErrorCategory,
+    rawModelRef: string | undefined,
+    explicitProvider?: string,
+  ): void {
+    const at = this.deps.now();
+    if (category === "context_overflow" || category === "aborted" || category === "runtime_error") {
+      return;
+    }
+
+    let canonical: string | undefined;
+    let parsed: ParsedModelRef | undefined;
+    if (rawModelRef?.trim() && rawModelRef.trim() !== "unknown") {
+      try {
+        parsed = parseModelRef(rawModelRef.trim());
+        canonical = parsed.canonical;
+      } catch {
+        canonical = rawModelRef.trim();
+      }
+    }
+
+    if (category === "rate_limited" || category === "provider_error") {
+      if (canonical) {
+        this.transientWarningByModel.set(canonical, { reason: category, at });
+      }
+      return;
+    }
+
+    // Tiered circuit breaker for quota_exhausted / auth_error:
+    // - Native Pi models: scope to the entire provider account so sibling models under the same
+    //   exhausted or unauthorized provider are marked unavailable together.
+    // - Aggregate external runtime models (agy): scope strictly to the individual modelRef so
+    //   unrelated model families behind agy are never collateral-damaged.
+    if (parsed?.engine === "agy") {
+      this.unavailableByModel.set(parsed.canonical, { reason: category, at });
+      this.transientWarningByModel.delete(parsed.canonical);
+      if (category === "quota_exhausted") {
+        this.quotaSeenByModel.set(parsed.canonical, at);
+      }
+      return;
+    }
+
+    const provider = parsed?.engine === "pi" ? parsed.provider : explicitProvider?.trim() || undefined;
+    if (provider) {
+      this.unavailableByProvider.set(provider, { reason: category, at });
+    }
+    if (canonical) {
+      this.unavailableByModel.set(canonical, { reason: category, at });
+      this.transientWarningByModel.delete(canonical);
+      if (category === "quota_exhausted") {
+        this.quotaSeenByModel.set(canonical, at);
+      }
+    }
   }
 
   private resolveActiveSessionProfile(): string | undefined {
@@ -1426,7 +1568,7 @@ export class SwarmController {
     const profileCatalog = this.loadCurrentProfileCatalog();
     const projectHints = detectProjectProfileHints(ctx.cwd, profileCatalog);
     const orgLoaded = loadProjectOrgConfig(ctx.cwd);
-    const models = buildModelCatalog(ctx, this.externalRuntimes, this.quotaSeenByModel);
+    const models = this.buildCurrentModelCatalog(ctx);
     const designQcPairs = listDesignQcPairs(profileCatalog);
     const profiles = [...profileCatalog.profiles.values()]
       .sort((a, b) => a.id.localeCompare(b.id))
@@ -1465,7 +1607,7 @@ export class SwarmController {
       "Concrete models:",
       formatModelCatalogSummary(models) || "- (no models enumerated)",
       "",
-      `Reviewer guidance: For substantive implementer changes, spawn role="reviewer" with a different concrete model family than the implementer.${qcPairingGuidance}`,
+      `Reviewer guidance: For substantive implementer changes, spawn role="reviewer" with a strong concrete model from a different family than the implementer; if all cross-family strong models are unavailable, do NOT downgrade to weak/mini/flash/local models — fall back to the leader's own strong model.${qcPairingGuidance}`,
     ];
     return {
       profilesDir: profileCatalog.profilesDir,
@@ -1511,6 +1653,33 @@ export class SwarmController {
       return `agy:${this.sessionRuntimeModel}`;
     }
     return ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "unknown";
+  }
+
+  private currentCanonicalModelRef(ctx: ExtensionContext): string | undefined {
+    if (this.isExternalDirectLeadActive(ctx) && this.activeDirectRuntime?.model) {
+      return `${this.activeDirectRuntime.runtimeId}:${this.activeDirectRuntime.model}`;
+    }
+    if (this.sessionRuntime === "agy" && this.sessionRuntimeModel) {
+      return `agy:${this.sessionRuntimeModel}`;
+    }
+    return ctx.model ? `pi:${ctx.model.provider}/${ctx.model.id}` : undefined;
+  }
+
+  private resolveReviewerSuggestionsForLead(ctx: ExtensionContext, implementerModelRef: string | undefined) {
+    const catalog = this.buildCurrentModelCatalog(ctx);
+    const leaderModelRef = this.currentCanonicalModelRef(ctx);
+    return resolveCrossFamilyReviewerModels(
+      implementerModelRef,
+      catalog.entries.map((entry) => ({
+        ref: entry.modelRef,
+        sawQuota: entry.sawQuota,
+        unavailableReason: entry.unavailableReason,
+        localFree: entry.localFree,
+        engine: entry.engine,
+        provider: entry.provider,
+      })),
+      leaderModelRef ? { leaderModelRef } : undefined,
+    );
   }
 
   get sessionSignal(): AbortSignal {
@@ -2104,12 +2273,11 @@ export class SwarmController {
     ownerGeneration: number,
   ): Promise<void> {
     try {
-      const lineage = await findLeaderLineage(ctx.cwd, ctx.sessionManager.getSessionId());
-      if (!this.isCurrent(owner, ownerGeneration) || !lineage) return;
-      const configured = this.settings.get().settings.leaderRecycling.maxReplacements;
-      const effectiveMax = mergeLeaderMaxReplacements(configured, lineage.policy.maxReplacements);
-      this.leaderGenerationNumber = lineage.currentGeneration;
-      this.leaderMaxGenerations = effectiveMax === null ? null : effectiveMax + 1;
+      const resolved = await this.leaderRuntime.resolveSessionLineage(ctx);
+      if (!this.isCurrent(owner, ownerGeneration) || !resolved) return;
+      this.leaderGenerationNumber = resolved.generation;
+      this.leaderMaxGenerations =
+        resolved.effectiveMaxReplacements === null ? null : resolved.effectiveMaxReplacements + 1;
     } catch {
       // Best-effort generation recovery; never block session startup or reload.
     }
@@ -2219,6 +2387,7 @@ export class SwarmController {
   }
 
   private forceIdleShutdown(ctx: ExtensionContext, details: SwarmMessageDetails | Record<string, never> = {}): void {
+    this.gracefulShutdownRequested = true;
     ctx.shutdown();
     this.postFollowUp("", { details, triggerTurn: true });
     ctx.abort();
@@ -2675,8 +2844,43 @@ export class SwarmController {
     }
   }
 
+  observeWorkerMessageEnd(event: MessageEndEvent, ctx: ExtensionContext): void {
+    if (!this.isCurrent(ctx) || this.sessionRuntime === "agy") return;
+    const message = event.message;
+    if (message?.role !== "assistant") return;
+    const assistant = message as {
+      stopReason?: unknown;
+      errorMessage?: unknown;
+      provider?: unknown;
+      model?: unknown;
+      timestamp?: unknown;
+    };
+    const stopReason = typeof assistant.stopReason === "string" ? assistant.stopReason : undefined;
+    const errorMessage =
+      typeof assistant.errorMessage === "string" && assistant.errorMessage.trim()
+        ? assistant.errorMessage.trim()
+        : undefined;
+    const provider =
+      typeof assistant.provider === "string" && assistant.provider.trim() ? assistant.provider.trim() : undefined;
+    const model = typeof assistant.model === "string" && assistant.model.trim() ? assistant.model.trim() : undefined;
+    const timestamp = typeof assistant.timestamp === "number" ? assistant.timestamp : undefined;
+
+    this.nativeWorkerTurnState.sawAssistantMessage = true;
+    this.nativeWorkerTurnState.lastAssistantStopReason = stopReason;
+    this.nativeWorkerTurnState.lastAssistantErrorMessage = errorMessage;
+    this.nativeWorkerTurnState.lastAssistantProvider = provider ?? ctx.model?.provider;
+    this.nativeWorkerTurnState.lastAssistantModelRef =
+      provider && model ? `pi:${provider}/${model}` : this.currentCanonicalModelRef(ctx);
+    this.nativeWorkerTurnState.lastAssistantMessageFingerprint = `${this.nativeWorkerTurnState.turnSeq}:${timestamp ?? "no-ts"}:${stopReason ?? "none"}:${errorMessage ?? ""}`;
+  }
+
   async agentStarted(ctx: ExtensionContext): Promise<void> {
     if (!this.isCurrent(ctx)) return;
+    this.nativeWorkerTurnState = {
+      turnSeq: this.nativeWorkerTurnState.turnSeq + 1,
+      sawAssistantMessage: false,
+      repliedToLeadInTurn: false,
+    };
     this.cacheWarmingPolicy.resetWaitWindow();
     await this.leaderRuntime.agentStarted(ctx);
   }
@@ -2684,6 +2888,8 @@ export class SwarmController {
   async agentSettled(ctx: ExtensionContext, aborted = false): Promise<void> {
     if (!this.isCurrent(ctx)) return;
     await this.leaderRuntime.agentSettled(ctx, aborted);
+    if (!this.isCurrent(ctx)) return;
+    await this.reportNativeWorkerTerminalInterrupt(ctx, aborted).catch(() => undefined);
     if (!this.isCurrent(ctx) || !this.recycling) return;
     const run = this.recyclingChain.then(() => this.agentSettledOwned(ctx));
     this.recyclingChain = run.catch(() => undefined);
@@ -2691,6 +2897,108 @@ export class SwarmController {
       if (this.isCurrent(ctx))
         this.notify(ctx, `Pi Agent Swarm context recycling failed: ${safeError(error)}`, "error");
     });
+  }
+
+  private async reportNativeWorkerTerminalInterrupt(ctx: ExtensionContext, aborted: boolean): Promise<void> {
+    if (this.sessionRuntime === "agy" || this.gracefulShutdownRequested || !this.membership) return;
+    const selfSessionId = ctx.sessionManager.getSessionId();
+    if (this.defaultLead || this.sessionRole === "lead" || this.sessionRole === "solo") return;
+    if (this.leadSessionId === selfSessionId) return;
+    const initialTarget = this.leadSessionId ?? this.parentSessionId;
+    if (!initialTarget || initialTarget === selfSessionId) return;
+
+    const turnState = this.nativeWorkerTurnState;
+    if (turnState.repliedToLeadInTurn) return;
+
+    const stopReason = turnState.lastAssistantStopReason;
+    const errorMessage = turnState.lastAssistantErrorMessage;
+    // Do not false-alarm on healthy completions (including transient retries that ultimately succeeded).
+    if ((stopReason === "stop" || stopReason === "toolUse") && !errorMessage && !aborted) {
+      return;
+    }
+    const isTerminalInterrupt = stopReason === "error" || stopReason === "aborted" || Boolean(errorMessage) || aborted;
+    if (!isTerminalInterrupt) return;
+
+    const dedupKey = turnState.lastAssistantMessageFingerprint ?? `${turnState.turnSeq}:aborted:${aborted}`;
+    if (
+      turnState.reportedInterruptKey === dedupKey ||
+      this.reportedNativeInterruptKeys.has(dedupKey) ||
+      this.inFlightNativeInterruptKeys.has(dedupKey)
+    ) {
+      return;
+    }
+    this.inFlightNativeInterruptKeys.add(dedupKey);
+
+    try {
+      const owner = ctx.sessionManager;
+      const ownerGeneration = this.generation;
+      await this.refreshLead().catch(() => undefined);
+      if (!this.isCurrent(owner, ownerGeneration) || !this.membership || this.gracefulShutdownRequested) return;
+
+      const targetSessionId = this.leadSessionId ?? this.parentSessionId;
+      if (!targetSessionId || targetSessionId === selfSessionId) return;
+
+      const category = classifyWorkerError({ stopReason, errorMessage, aborted });
+      const modelRef = normalizeModelRefForSignal(
+        turnState.lastAssistantModelRef ?? this.currentCanonicalModelRef(ctx) ?? this.currentModelRef(ctx),
+        "pi",
+      );
+      const provider = turnState.lastAssistantProvider ?? ctx.model?.provider;
+      const scope = computeErrorScope(category, modelRef, provider);
+      const effectiveStopReason = stopReason ?? (aborted ? "aborted" : "error");
+      const text = formatWorkerErrorSignal({
+        category,
+        stopReason: effectiveStopReason,
+        modelRef,
+        provider,
+        scope,
+        errorMessage,
+      });
+
+      this.sendingInternalInterruptReport = true;
+      let delivered = false;
+      try {
+        const replyTo = this.lastNativeWorkerMessageId;
+        const sent = await this.send(
+          ctx,
+          replyTo
+            ? {
+                targetSessionId,
+                mode: "reply",
+                replyTo,
+                taskStatus: "working",
+                text,
+              }
+            : {
+                targetSessionId,
+                mode: "notify",
+                taskStatus: "working",
+                text,
+              },
+          this.controller.signal,
+        );
+        delivered = sent.acknowledgement.accepted;
+      } catch {
+        delivered = false;
+      } finally {
+        this.sendingInternalInterruptReport = false;
+      }
+
+      if (delivered) {
+        turnState.reportedInterruptKey = dedupKey;
+        this.reportedNativeInterruptKeys.add(dedupKey);
+        const taskId = this.recycling?.launch.lineageId ?? this.lastNativeWorkerMessageId ?? `worker:${selfSessionId}`;
+        const workerRole: WorkerRole = isWorkerRole(this.sessionRole) ? this.sessionRole : "implementer";
+        this.recordLedger(ctx.cwd, {
+          event: "run_failed",
+          ...this.taskLedgerBase(taskId, workerRole, this.sessionProfile, "pi", modelRef),
+          error_class: category,
+          retryable: category === "rate_limited" || category === "provider_error",
+        });
+      }
+    } finally {
+      this.inFlightNativeInterruptKeys.delete(dedupKey);
+    }
   }
 
   private async agentSettledOwned(ctx: ExtensionContext): Promise<void> {
@@ -2984,6 +3292,7 @@ export class SwarmController {
       mode: options.mode,
       text: `${metricPrefix}${options.text}`,
       ...(options.replyTo ? { replyTo: options.replyTo } : {}),
+      ...(options.taskStatus ? { taskStatus: options.taskStatus } : {}),
     });
     const owner = ctx.sessionManager;
     const ownerGeneration = this.generation;
@@ -3042,6 +3351,9 @@ export class SwarmController {
       this.recycling.handoff = options.handoff;
     }
     if (acknowledgement.accepted) {
+      if (options.mode === "reply" && !this.sendingInternalInterruptReport) {
+        this.nativeWorkerTurnState.repliedToLeadInTurn = true;
+      }
       const taskId = this.recycling?.launch.lineageId ?? options.replyTo ?? message.id;
       const model = this.currentModelRef(ctx);
       if (options.mode === "reply") {
@@ -3067,6 +3379,9 @@ export class SwarmController {
         }
       } else {
         const targetRecord = this.childRecords.get(options.targetSessionId);
+        if (targetRecord && !targetRecord.terminated) {
+          targetRecord.repliedNormally = false;
+        }
         this.recordLedger(ctx.cwd, {
           event: "task_sent",
           ...this.taskLedgerBase(
@@ -3087,7 +3402,7 @@ export class SwarmController {
   private createMessage(
     self: SwarmPeerDescription,
     draft: Pick<SwarmMessage, "toSessionId" | "mode" | "text"> &
-      Partial<Pick<SwarmMessage, "replyTo" | "kind" | "launchId">>,
+      Partial<Pick<SwarmMessage, "replyTo" | "kind" | "launchId" | "taskStatus">>,
   ): SwarmMessage {
     const issuedAt = this.deps.now();
     return {
@@ -3134,6 +3449,8 @@ export class SwarmController {
       if (childMeta?.leases?.length) {
         await this.resourceLeases.releaseMany(childMeta.leases).catch(() => undefined);
         childMeta.leases = [];
+      } else {
+        await this.resourceLeases.releaseBySessionId(targetSessionId).catch(() => undefined);
       }
       const pendingMeta = childMeta ? this.pendingReviewTasks.get(childMeta.taskId) : undefined;
       if (
@@ -3392,7 +3709,10 @@ export class SwarmController {
         ...(childEngine === "agy" ? { runtime: "agy", runtimeModel: childRuntimeModel } : {}),
         ...(effectiveReadableDirs.length > 0 ? { readableDirs: effectiveReadableDirs } : {}),
       };
-      const launchEnvironment = launchEnvelopeEnvironment(envelope);
+      const launchEnvironment = {
+        ...launchEnvelopeEnvironment(envelope),
+        PI_SWARM_WORKER: "1",
+      };
       launcher = await this.deps.createLauncher(invocation, directory, launchEnvironment);
       if (!this.isCurrent(owner, ownerGeneration)) throw staleError();
       const split = await terminalAdapter.spawnSplit({
@@ -3409,8 +3729,20 @@ export class SwarmController {
       this.updateStatus(statusToken, "swarm: waiting for child session");
       const child = await this.waitForChild(launchId, operationSignal, owner, ownerGeneration);
       launchedChildSessionId = child.sessionId;
+      if (acquiredLeases.length > 0) {
+        await this.resourceLeases
+          .bindWorker(acquiredLeases, {
+            workerPid: child.pid,
+            sessionId: child.sessionId,
+            workerName: child.name ?? name,
+            workerCwd: child.cwd,
+          })
+          .catch(() => undefined);
+      }
       this.childRecords.set(child.sessionId, {
         taskId,
+        launchId,
+        name: child.name ?? name,
         role,
         profile: resolvedProfile.id,
         engine: childEngine,
@@ -3494,6 +3826,10 @@ export class SwarmController {
         retryable: false,
       });
       const partial = splitCreated || (isTerminalLaunchError(error) && error.splitCreated);
+      const orphanTerminalId = terminalId ?? (isTerminalLaunchError(error) ? error.terminalId : undefined);
+      if (partial && orphanTerminalId) {
+        await terminalAdapter.closeSplit?.(orphanTerminalId).catch(() => undefined);
+      }
       if (!partial && claimedMembership?.rollbackLaunch === rollbackOwner && this.membership === claimedMembership) {
         await this.leaveGroupInternal();
       }
@@ -3608,6 +3944,7 @@ export class SwarmController {
         if (deliverySignal?.aborted || !this.isCurrent(owner, ownerGeneration)) throw staleError();
         const activeContext = this.activeContext;
         if (message.kind === "shutdown") {
+          this.gracefulShutdownRequested = true;
           // Control-plane graceful shutdown: exit without entering the model context.
           // Authorization (parent or current lead) is enforced by the transport's
           // messagePolicyError, so only permitted senders reach this branch. Pi
@@ -3988,14 +4325,29 @@ export class SwarmController {
       this.enqueueExternalWorkerTurn(workerCtx, message, owner, ownerGeneration);
       return false;
     }
+    if (this.sessionRuntime !== "agy" && (message.mode === "kickoff" || message.mode === "request" || isLeaderNotify)) {
+      this.lastNativeWorkerMessageId = message.id;
+    }
+    const urgentSignal = isUrgentWorkerSignal(message.text);
     const shouldTrigger = resolvedTrigger ?? this.resolveTriggerTurn(message);
     let governanceSuffix = "";
-    if (message.mode === "reply" && this.activeContext) {
-      if (message.text.includes("[SWARM_SIGNAL:QUOTA_EXHAUSTED]")) {
-        const senderMeta = this.childRecords.get(message.fromSessionId);
-        if (senderMeta?.model) this.noteModelQuota(senderMeta.model);
+    if (this.activeContext && message.mode !== "reply") {
+      const parsedNotifyError = parseSwarmErrorSignal(message.text);
+      if (parsedNotifyError) {
+        const senderRecord = this.childRecords.get(message.fromSessionId);
+        const affectedModel = parsedNotifyError.model ?? senderRecord?.model;
+        this.applyModelCircuitBreaker(parsedNotifyError.category, affectedModel, parsedNotifyError.provider);
       }
+    }
+    if (message.mode === "reply" && this.activeContext) {
       const childRecord = this.childRecords.get(message.fromSessionId);
+      const parsedErrorSignal = parseSwarmErrorSignal(message.text);
+      if (parsedErrorSignal) {
+        const affectedModel = parsedErrorSignal.model ?? childRecord?.model;
+        this.applyModelCircuitBreaker(parsedErrorSignal.category, affectedModel, parsedErrorSignal.provider);
+      } else if (message.text.includes("[SWARM_SIGNAL:QUOTA_EXHAUSTED]") && childRecord?.model) {
+        this.noteModelQuota(childRecord.model);
+      }
       const replyTaskId = childRecord?.taskId ?? message.replyTo ?? message.id;
       const replyRole = childRecord?.role ?? "implementer";
       const replyProfile = childRecord?.profile ?? "default";
@@ -4010,6 +4362,7 @@ export class SwarmController {
       if (childRecord?.role === "reviewer") {
         const parsedVerdict = parseReviewerVerdict(message.text);
         if (parsedVerdict) {
+          childRecord.repliedNormally = message.taskStatus !== "working";
           try {
             this.verdictStore.recordFromReviewer({
               messageId: message.id,
@@ -4059,45 +4412,65 @@ export class SwarmController {
           }
         } else {
           const signalMatch = /\[SWARM_SIGNAL:[^\]]+\]/u.exec(message.text);
+          const pendingImplModel = this.pendingReviewTasks.get(replyTaskId)?.implementerModel ?? replyModel;
+          const reviewerSuggestion = this.resolveReviewerSuggestionsForLead(this.activeContext, pendingImplModel);
           governanceSuffix = formatReviewerMissingVerdictNotice({
             reviewerName: sender,
             taskId: replyTaskId,
             ...(signalMatch ? { interruptedSignal: signalMatch[0] } : {}),
+            ...(reviewerSuggestion.models.length > 0
+              ? {
+                  suggestedReviewerModels: reviewerSuggestion.models,
+                  fallbackToLeaderModel: reviewerSuggestion.fallbackToLeaderModel,
+                }
+              : {}),
           });
         }
       } else if (childRecord?.role === "implementer") {
-        if (!this.verdictStore.hasPassingVerdict(replyTaskId)) {
-          const profileCatalog = this.loadCurrentProfileCatalog();
-          const companionQcProfile = resolveCompanionReviewerProfile(replyProfile, profileCatalog);
-          this.pendingReviewTasks.set(replyTaskId, {
-            implementerSessionId: message.fromSessionId,
-            implementerName: sender,
-            implementerModel: replyModel,
-            implementerProfile: replyProfile,
-            ...(companionQcProfile ? { recommendedReviewerProfile: companionQcProfile } : {}),
-          });
-          const reviewPolicy = this.effectiveReviewPolicy(this.activeContext.cwd);
-          const effectiveTaskReviewPolicy =
-            reviewPolicy === "off" ? "off" : companionQcProfile ? "required" : reviewPolicy;
-          if (effectiveTaskReviewPolicy === "suggest" || effectiveTaskReviewPolicy === "required") {
-            const catalog = buildModelCatalog(this.activeContext, this.externalRuntimes, this.quotaSeenByModel);
-            const suggestedReviewerModels = suggestCrossFamilyReviewerModels(
-              replyModel,
-              catalog.entries.map((entry) => ({ ref: entry.modelRef, sawQuota: entry.sawQuota })),
-            );
-            governanceSuffix = formatReviewGovernanceReminder({
-              policy: effectiveTaskReviewPolicy,
-              taskId: replyTaskId,
+        if (!urgentSignal) {
+          // Only explicit taskStatus="completed" marks a worker as normally finished;
+          // progress checkpoints (taskStatus="working" or omitted) keep crash alerting active.
+          if (message.taskStatus === "completed") {
+            childRecord.repliedNormally = true;
+          } else if (message.taskStatus === "working") {
+            childRecord.repliedNormally = false;
+          }
+          if (!this.verdictStore.hasPassingVerdict(replyTaskId)) {
+            const profileCatalog = this.loadCurrentProfileCatalog();
+            const companionQcProfile = resolveCompanionReviewerProfile(replyProfile, profileCatalog);
+            this.pendingReviewTasks.set(replyTaskId, {
+              implementerSessionId: message.fromSessionId,
               implementerName: sender,
               implementerModel: replyModel,
               implementerProfile: replyProfile,
               ...(companionQcProfile ? { recommendedReviewerProfile: companionQcProfile } : {}),
-              suggestedReviewerModels,
             });
+            const reviewPolicy = this.effectiveReviewPolicy(this.activeContext.cwd);
+            const effectiveTaskReviewPolicy =
+              reviewPolicy === "off" ? "off" : companionQcProfile ? "required" : reviewPolicy;
+            if (effectiveTaskReviewPolicy === "suggest" || effectiveTaskReviewPolicy === "required") {
+              const reviewerSuggestion = this.resolveReviewerSuggestionsForLead(this.activeContext, replyModel);
+              governanceSuffix = formatReviewGovernanceReminder({
+                policy: effectiveTaskReviewPolicy,
+                taskId: replyTaskId,
+                implementerName: sender,
+                implementerModel: replyModel,
+                implementerProfile: replyProfile,
+                ...(companionQcProfile ? { recommendedReviewerProfile: companionQcProfile } : {}),
+                suggestedReviewerModels: reviewerSuggestion.models,
+                fallbackToLeaderModel: reviewerSuggestion.fallbackToLeaderModel,
+              });
+            }
           }
         }
+      } else if (childRecord && !urgentSignal) {
+        if (message.taskStatus === "completed") {
+          childRecord.repliedNormally = true;
+        } else if (message.taskStatus === "working") {
+          childRecord.repliedNormally = false;
+        }
       }
-      if (childRecord) {
+      if (childRecord && !urgentSignal) {
         this.recordLedger(this.activeContext.cwd, {
           event: "run_completed",
           ...this.taskLedgerBase(replyTaskId, replyRole, replyProfile, replyEngine, replyModel),
@@ -4112,7 +4485,9 @@ export class SwarmController {
     const wantsTrigger = allowTrigger && shouldTrigger && !this.leaderRuntime.shouldDeferFollowUp();
     const activeCtx = this.activeContext;
     const wantsExternalDirectDelivery =
-      allowTrigger && !this.leaderRuntime.shouldDeferFollowUp() && (shouldTrigger || message.mode === "reply");
+      allowTrigger &&
+      !this.leaderRuntime.shouldDeferFollowUp() &&
+      (shouldTrigger || message.mode === "reply" || urgentSignal);
     if (wantsExternalDirectDelivery && activeCtx && this.isExternalDirectLeadActive(activeCtx)) {
       // M0 single-brain routing: when an external direct runtime (e.g. /agy on) owns the lead
       // loop, record the swarm message for visibility without waking the underlying Pi native model,
@@ -4144,7 +4519,20 @@ export class SwarmController {
       for (const [sessionId, meta] of this.childRecords) {
         if (meta.terminated) continue;
         if (!liveIds.has(sessionId)) {
-          meta.terminated = true;
+          const graceMs = Math.max(0, this.deps.childCrashGraceMs ?? DEFAULT_CHILD_CRASH_GRACE_MS);
+          const activeCtx = this.activeContext;
+          if (activeCtx && this.deps.now() - meta.startedAt >= graceMs) {
+            await this.handleDisappearedChild(activeCtx, activeCtx.sessionManager, this.generation, sessionId, meta);
+          } else {
+            meta.terminated = true;
+            this.clearPendingKickoffsForSession(sessionId);
+            if (meta.leases?.length) {
+              await this.resourceLeases.releaseMany(meta.leases).catch(() => undefined);
+              meta.leases = [];
+            } else {
+              await this.resourceLeases.releaseBySessionId(sessionId).catch(() => undefined);
+            }
+          }
           continue;
         }
         active += 1;
@@ -4212,6 +4600,13 @@ export class SwarmController {
         this.pendingKickoffIds.delete(kickoffId);
       }
     }
+  }
+
+  private hasPendingKickoffForSession(sessionId: string): boolean {
+    for (const ownerSessionId of this.pendingKickoffOwners.values()) {
+      if (ownerSessionId === sessionId) return true;
+    }
+    return false;
   }
 
   private clearPendingKickoffsForSession(sessionId: string): void {
@@ -4287,15 +4682,23 @@ export class SwarmController {
     if (!targetSessionId || targetSessionId === ctx.sessionManager.getSessionId()) return;
     const replyText = this.formatExternalWorkerReply(result);
     if (!replyText) return;
+    const replyTo = this.lastExternalWorkerMessageId;
     await this.send(
       ctx,
-      {
-        targetSessionId,
-        text: replyText,
-        mode: "reply",
-        ...(this.lastExternalWorkerMessageId ? { replyTo: this.lastExternalWorkerMessageId } : {}),
-        taskStatus: result.ok && !result.sawQuota && !result.error ? "completed" : "working",
-      },
+      replyTo
+        ? {
+            targetSessionId,
+            text: replyText,
+            mode: "reply",
+            replyTo,
+            taskStatus: result.ok && !result.sawQuota && !result.error ? "completed" : "working",
+          }
+        : {
+            targetSessionId,
+            text: replyText,
+            mode: "notify",
+            taskStatus: result.ok && !result.sawQuota && !result.error ? "completed" : "working",
+          },
       this.controller.signal,
     ).catch(() => undefined);
   }
@@ -4409,15 +4812,24 @@ export class SwarmController {
   private resolveTriggerTurn(message: SwarmMessage): boolean {
     if (message.mode === "request" || message.mode === "kickoff") return true;
     if (this.isLeaderNotifyForWorker(message)) return true;
-    if (message.mode !== "reply" || !message.replyTo) return false;
-    // A reply to a pending kickoff is a completion report: it enters the context
-    // now but only wakes the leader once every outstanding kickoff has reported.
-    if (this.pendingKickoffIds.delete(message.replyTo)) {
-      this.pendingKickoffOwners.delete(message.replyTo);
-      return this.pendingKickoffIds.size === 0;
+    const urgentSignal = isUrgentWorkerSignal(message.text);
+    if (message.mode === "reply" && message.replyTo) {
+      // A reply to a pending kickoff is a completion report: it enters the context
+      // now but normally only wakes the leader once every outstanding kickoff has reported.
+      // Urgent interruption/quota/crash/disconnect signals ALWAYS wake the leader immediately.
+      if (this.pendingKickoffIds.delete(message.replyTo)) {
+        this.pendingKickoffOwners.delete(message.replyTo);
+        if (urgentSignal) return true;
+        return this.pendingKickoffIds.size === 0;
+      }
+      // Any other reply (request or notify) is an answer and wakes the peer.
+      return true;
     }
-    // Any other reply (request or notify) is an answer and wakes the peer.
-    return true;
+    if (urgentSignal) {
+      this.clearPendingKickoffsForSession(message.fromSessionId);
+      return true;
+    }
+    return false;
   }
 
   private async waitForChild(
@@ -4489,9 +4901,15 @@ export class SwarmController {
 
   private async cleanupActive(reloading: boolean): Promise<void> {
     this.generation += 1;
+    this.stopChildHealthWatcher();
     this.stopMissionTimers();
     this.stopExternalTurnSubscription();
     this.externalAutoNameMessages.length = 0;
+    this.lastNativeWorkerMessageId = undefined;
+    this.gracefulShutdownRequested = false;
+    this.inFlightNativeInterruptKeys.clear();
+    this.reportedNativeInterruptKeys.clear();
+    this.childHealthCheckInFlight = false;
     this.controller.abort();
     let cleanupError: unknown;
     try {
@@ -4999,6 +5417,169 @@ export class SwarmController {
       clearInterval(this.leadWatcher);
       this.leadWatcher = undefined;
     }
+  }
+
+  private startChildHealthWatcher(): void {
+    this.stopChildHealthWatcher();
+    const intervalMs = Math.max(20, this.deps.childHealthCheckIntervalMs ?? DEFAULT_CHILD_HEALTH_CHECK_INTERVAL_MS);
+    this.childHealthWatcher = setInterval(() => {
+      void this.checkChildHealthOnce();
+    }, intervalMs);
+  }
+
+  private stopChildHealthWatcher(): void {
+    if (this.childHealthWatcher !== undefined) {
+      clearInterval(this.childHealthWatcher);
+      this.childHealthWatcher = undefined;
+    }
+  }
+
+  private async checkChildHealthOnce(): Promise<void> {
+    if (this.childHealthCheckInFlight || this.controller.signal.aborted) return;
+    const activeCtx = this.activeContext;
+    const membership = this.membership;
+    if (!activeCtx || !membership || !this.isActiveLead(activeCtx)) return;
+
+    const graceMs = Math.max(0, this.deps.childCrashGraceMs ?? DEFAULT_CHILD_CRASH_GRACE_MS);
+    const now = this.deps.now();
+    const monitored: [string, NonNullable<ReturnType<typeof this.childRecords.get>>][] = [];
+    for (const [sessionId, meta] of this.childRecords) {
+      if (meta.terminated) continue;
+      if (now - meta.startedAt < graceMs) continue;
+      monitored.push([sessionId, meta]);
+    }
+    if (monitored.length === 0) return;
+
+    const owner = activeCtx.sessionManager;
+    const ownerGeneration = this.generation;
+    this.childHealthCheckInFlight = true;
+    try {
+      const peers = await membership.transport.listPeers(this.controller.signal);
+      if (this.controller.signal.aborted || this.membership !== membership || !this.isCurrent(owner, ownerGeneration)) {
+        return;
+      }
+      const liveIds = new Set(peers.map((peer) => peer.sessionId));
+      for (const [sessionId, meta] of monitored) {
+        if (meta.terminated) continue;
+        if (liveIds.has(sessionId)) continue;
+        await this.handleDisappearedChild(activeCtx, owner, ownerGeneration, sessionId, meta);
+        if (this.controller.signal.aborted || !this.isCurrent(owner, ownerGeneration)) return;
+      }
+    } catch {
+      // Transient transport discovery errors are retried on the next health tick.
+    } finally {
+      this.childHealthCheckInFlight = false;
+    }
+  }
+
+  private async handleDisappearedChild(
+    activeCtx: ExtensionContext,
+    owner: object,
+    ownerGeneration: number,
+    sessionId: string,
+    meta: NonNullable<ReturnType<typeof this.childRecords.get>>,
+  ): Promise<void> {
+    if (meta.terminated) return;
+    const hadPendingKickoff = this.hasPendingKickoffForSession(sessionId);
+    meta.terminated = true;
+
+    const releasedLeaseIds = (meta.leases ?? []).map((lease) => lease.resourceId);
+    if (meta.leases?.length) {
+      await this.resourceLeases.releaseMany(meta.leases).catch(() => undefined);
+      meta.leases = [];
+    } else {
+      await this.resourceLeases.releaseBySessionId(sessionId).catch(() => undefined);
+    }
+
+    this.clearPendingKickoffsForSession(sessionId);
+
+    // If the worker explicitly completed its task and has no outstanding kickoff,
+    // clean up its leases/state quietly without emitting a false crash alert.
+    if (meta.repliedNormally && !hadPendingKickoff) return;
+
+    const logDir = this.deps.environment.IWB_WORKER_LOG_DIR?.trim();
+    const diagnostic = logDir
+      ? await readWorkerExitDiagnostic(logDir, {
+          launchId: meta.launchId,
+          name: meta.name,
+          sessionId,
+        }).catch(() => undefined)
+      : undefined;
+
+    if (this.controller.signal.aborted || !this.isCurrent(owner, ownerGeneration)) return;
+
+    const isCrash = Boolean(
+      diagnostic &&
+        ((typeof diagnostic.exitCode === "number" && diagnostic.exitCode !== 0) ||
+          diagnostic.category ||
+          diagnostic.reason ||
+          diagnostic.tailExcerpt),
+    );
+    const kind: "worker_crashed" | "worker_disconnected" = isCrash ? "worker_crashed" : "worker_disconnected";
+
+    if (diagnostic) {
+      const diagText = [diagnostic.reason, diagnostic.tailExcerpt].filter(Boolean).join(" ");
+      let diagCategory: WorkerErrorCategory | undefined;
+      // Respect allowlisted diagnostic.category first (e.g. sandbox-worker-runner emits
+      // exitCode=78 with category="quota_exhausted" OR category="auth_error").
+      if (
+        diagnostic.category === "quota_exhausted" ||
+        diagnostic.category === "auth_error" ||
+        diagnostic.category === "rate_limited" ||
+        diagnostic.category === "provider_error"
+      ) {
+        diagCategory = diagnostic.category;
+      } else if (diagnostic.category === undefined || diagnostic.category === "worker_crashed") {
+        const inferred = diagText ? classifyWorkerError({ errorMessage: diagText }) : undefined;
+        if (
+          inferred === "quota_exhausted" ||
+          inferred === "auth_error" ||
+          inferred === "rate_limited" ||
+          inferred === "provider_error"
+        ) {
+          diagCategory = inferred;
+        } else if (diagnostic.exitCode === 78) {
+          // Only fall back to auth_error on rc=78 when category is absent/unrecognized.
+          diagCategory = "auth_error";
+        }
+      }
+      if (diagCategory) {
+        this.applyModelCircuitBreaker(diagCategory, meta.model);
+      }
+    }
+
+    this.recordLedger(activeCtx.cwd, {
+      event: "run_failed",
+      ...this.taskLedgerBase(meta.taskId, meta.role, meta.profile, meta.engine, meta.model),
+      error_class: kind,
+      retryable: false,
+    });
+
+    const alertText = formatWorkerDisappearanceAlert({
+      kind,
+      sessionId,
+      ...(meta.name ? { workerName: meta.name } : {}),
+      role: meta.role,
+      profile: meta.profile,
+      model: meta.model,
+      taskId: meta.taskId,
+      releasedLeases: releasedLeaseIds,
+      ...(diagnostic ? { diagnostic } : {}),
+    });
+
+    const issuedAt = this.deps.now();
+    const syntheticMessage: SwarmMessage = {
+      id: this.deps.randomId("msg"),
+      fromSessionId: sessionId,
+      ...(meta.name ? { fromName: meta.name } : {}),
+      fromCwd: meta.cwd,
+      toSessionId: activeCtx.sessionManager.getSessionId(),
+      mode: "notify",
+      text: alertText,
+      issuedAt,
+      expiresAt: issuedAt + DEFAULT_MESSAGE_TTL_MS,
+    };
+    this.receiveMessage(syntheticMessage, true);
   }
 
   // A resized terminal can cross a footer tier boundary, so re-render the badge with

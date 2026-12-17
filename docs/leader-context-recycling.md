@@ -61,6 +61,36 @@ When an active leader hits its replacement ceiling (for example `G6/6` with `max
 - **One-shot jump to unlimited is forbidden for models unless the user explicitly authorized unlimited iterations**: `unlimited: true` requires `userAuthorizedUnlimited: true` and a non-empty `userAuthorization` citing the user's explicit authorization.
 - Every expansion applies immediately without a blocking modal, persists to the lineage's `policy.maxReplacements` and `budgetOverrides[]` audit trail, appends a `leader_budget_expanded` event to the swarm ledger, refreshes the footer badge (`G6/6` → `G6/10` or `G6/∞`), and unlocks automatic recycling and post-timeout rotation across subsequent generations and `/reload`.
 
+## Rollback recovery and branch inheritance
+
+When a user resumes or forks a pre-handoff leader session (for example, rolling back from an untimely `G37` handoff to the predecessor `G36` session), the ancestor `lineage.json` already points `leaderSessionId` at the superseded successor. Without historical recovery, the rolled-back session would fall back to `G1` with the global default cap (such as `G1/6`), lose its `budgetOverrides` history, and split into an unlinked `G1` lineage on the next write.
+
+### Durable lineage history and branch metadata
+
+`schemaVersion: 1` remains backwards-compatible with existing `lineage.json` files and adds four optional, validated fields (protected against direct `updateLeaderLineage` mutation):
+
+- `generationSessions`: ordered `Array<{ generation: number; sessionId: string }>` populated on `initializeLeaderLineage` and updated on every `replacing → active` commit so any generation—including `G1`, which has no injected handoff message—can be traced back to its lineage.
+- `parentLineageId`, `branchedFromGeneration`, and `branchedFromSessionId`: provenance recorded when a rolled-back session forks a child lineage. `validateLeaderLineage` enforces safe lineage IDs (`SAFE_LINEAGE_ID`) and `1 <= branchedFromGeneration <= currentGeneration`.
+
+### Three-tier session resolution
+
+`LeaderRuntime.resolveSessionLineage(ctx)` is the single source of truth used by footer restoration (`restoreLeaderGenerationFromLineage`), `getBudgetStatus`, `canRecycleLeader`, recycling advisories, post-timeout budget checks, and write-path lineage acquisition:
+
+1. **Active tip match (`isHistoricalBranch: false`)**: matches an active/recoverable lineage whose `leaderSessionId === sessionId`.
+2. **Historical membership match (`isHistoricalBranch: true`)**: calls `findHistoricalLeaderLineage()` to scan `generationSessions` across `leader-lineages/*`, picking the most recently updated matching lineage and returning that session's recorded `generation` (`replacementCount = generation - 1`).
+3. **Legacy / forked branch fallback (`isHistoricalBranch: true`)**: scans the current session branch for the latest `pi-agent-swarm:leader-handoff` custom message (`details: { lineageId, generation: prevGen }`), validates `lineageId` against `SAFE_LINEAGE_ID`, and derives `generation = prevGen + 1`. It reads the ancestor `lineage.json` when present to inherit `policy.maxReplacements` and `budgetOverrides`. If the ancestor file was deleted or damaged, it still recovers `generation = prevGen + 1` and floors the effective cap at `max(configuredMax, replacementCount)` (or `null` if `replacementCount > MAX_LEADER_REPLACEMENTS`), preserving real generation accounting without silently granting extra replacements.
+
+Read-only paths always evaluate the rolled-back session's own `generation` and `replacementCount` rather than the superseded tip's counters, and do not inherit automatic-circuit failures recorded on a later generation. For example, rolling back from an exhausted `G37/37` successor to `G36` restores `G36/37` with one remaining replacement and preserves successor cooldown protection.
+
+### Branch inheritance on write
+
+Read-only inspection and footer restoration never mutate disk state. On the first write operation from a historical branch (`publish`, `expandBudget`, or `noteAutoFailure` without a known lineage ID), the runtime calls `forkLeaderLineage()` to atomically create a new child lineage under its own directory:
+
+- Inherits `currentGeneration = resolved.generation`, `replacementCount = resolved.generation - 1`, `effectiveMaxReplacements`, cloned `budgetOverrides`, and `generationSessions` prior to the branch point plus `{ generation, sessionId }`.
+- Leaves the ancestor `lineage.json` and all previously published `generations/*.md` handoff files completely untouched, so switching back to the original successor remains intact.
+- Preflights exhausted budgets in `publish()` when no `budgetOverride` is supplied, rejecting without creating an orphan branch directory.
+- Once forked, the rolled-back session owns the new branch as its active `leaderSessionId`, so subsequent `/reload`, `/resume`, and writes hit tier 1 directly without creating duplicate forks.
+
 ## Post-timeout mission rotation
 
 Completing a mission after its initial deadline, or allowing final wrap-up to close it automatically, marks the current leader generation as timed out. If leader recycling is enabled, the session is persisted, replacement budget remains, and the automatic circuit is closed, the next `mission start` is rejected until the leader calls `leader_handoff` (native Pi) or `swarm_leader_handoff` (`agy`). This prevents multiple expired work windows from accumulating in one leader context. A leader that cannot recycle clears the gate and may start the next mission directly.
@@ -166,4 +196,4 @@ npm test
 npm run e2e:leader-handoff
 ```
 
-Tests use temporary directories, mocked Pi lifecycle boundaries, and the real AgentSession/RPC faux-provider handoff E2E. They cover preflight failure without `newSession` followed by retry and deferred-message replay, streaming handoff consumption, bounded model restoration, fresh-generation cooldown, pre-commit rollback and post-commit degradation, committed-successor isolation when a stale restore unblocks after S3 takes over, durable automatic failure counting with a successor reset, retained deferred bodies, timer cleanup, lineage reuse after reset, disabled deferred-tool preservation, real tool-result interleaving in mixed and duplicate handoff batches, concurrent apply rejection, bounded apply redispatch and release, a 35-second idle wait, milestone advisories, stale-callback rejection, G1→G2→G3 reply refresh, and repeatable handoff artifacts.
+Tests use temporary directories, mocked Pi lifecycle boundaries, and the real AgentSession/RPC faux-provider handoff E2E. They cover preflight failure without `newSession` followed by retry and deferred-message replay, streaming handoff consumption, bounded model restoration, fresh-generation cooldown, pre-commit rollback and post-commit degradation, committed-successor isolation when a stale restore unblocks after S3 takes over, durable automatic failure counting with a successor reset, retained deferred bodies, timer cleanup, lineage reuse after reset, disabled deferred-tool preservation, real tool-result interleaving in mixed and duplicate handoff batches, concurrent apply rejection, bounded apply redispatch and release, a 35-second idle wait, milestone advisories, stale-callback rejection, G1→G2→G3 reply refresh, rollback generation recovery and branch inheritance (`packages/pi-agent-swarm/test/leader-lineage-rollback-e2e.test.ts`), and repeatable handoff artifacts.

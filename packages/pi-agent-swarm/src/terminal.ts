@@ -14,6 +14,7 @@ export interface SwarmTerminalPort {
     signal?: AbortSignal;
     isCurrent(): boolean;
   }): Promise<{ terminalId: string; version: string }>;
+  closeSplit?(terminalId: string): Promise<void>;
 }
 
 export function createDefaultTerminalPort(

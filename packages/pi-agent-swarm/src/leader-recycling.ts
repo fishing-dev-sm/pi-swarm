@@ -130,12 +130,30 @@ export type LeaderLineageState =
 
 export type LeaderHandoffContent = WorkerHandoffContent;
 
+export interface LeaderGenerationSessionRecord {
+  generation: number;
+  sessionId: string;
+}
+
+export interface HistoricalLeaderLineageMatch {
+  lineage: LeaderLineage;
+  generation: number;
+}
+
 export type LeaderLineage = {
   schemaVersion: 1;
   lineageId: string;
   projectRoot: string;
   leaderSessionId: string;
   successorSessionId?: string;
+  /** Ordered history of generation -> sessionId bindings for rollback discovery (including G1). */
+  generationSessions?: LeaderGenerationSessionRecord[];
+  /** Ancestor lineage ID when this lineage forked from a superseded generation. */
+  parentLineageId?: string;
+  /** 1-based generation in the parent lineage from which this branch forked. */
+  branchedFromGeneration?: number;
+  /** Session ID that initiated the branch from the parent lineage. */
+  branchedFromSessionId?: string;
   originalObjective: string;
   policy: LeaderRecyclingPolicy;
   currentGeneration: number;
@@ -559,6 +577,35 @@ export function buildLeaderHandoffAdvisory(evidence: {
   ].join("\n");
 }
 
+export function buildLeaderBudgetExhaustedAdvisory(options: {
+  currentGeneration: number;
+  maxGenerations: number;
+  trigger: "context_pressure" | "post_timeout";
+  signals: readonly string[];
+  inFlightWorkerCount: number;
+  busToolName: "session_bus" | "swarm_bus";
+  handoffToolName: "leader_handoff" | "swarm_leader_handoff";
+}): string {
+  const cap = `G${options.currentGeneration}/${options.maxGenerations}`;
+  const causeLine =
+    options.trigger === "post_timeout"
+      ? "- Trigger: The previous mission countdown expired and closed in convergence mode."
+      : `- Context pressure signals: ${options.signals.join(", ")}.`;
+  return [
+    "[Pi Agent Swarm leader generation budget exhausted]",
+    `Current leader lineage has reached its configured generation cap (${cap}; remaining replacements: 0).`,
+    causeLine,
+    `- In-flight workers: ${options.inFlightWorkerCount}.`,
+    "Do NOT expand the generation cap or call leader handoff without explicit user authorization.",
+    `Ask the user now: briefly report current progress and remaining work, recommend a concrete finite expansion (for example +3 generations) if more rotations are needed, or tell the user they can run /swarm handoff --override (+N | unlimited).`,
+    `After explicit user authorization, expand via ${options.busToolName}(action="leader_budget", budgetAction="expand", ...) or pass budgetOverride to ${options.handoffToolName}. If only final wrap-up remains, you may converge and finish in this generation instead.`,
+  ].join("\n");
+}
+
+export function isSafeLeaderLineageId(value: string): boolean {
+  return SAFE_LINEAGE_ID.test(value);
+}
+
 export function leaderLineagePaths(projectRoot: string, lineageId: string, generation: number): LeaderLineagePaths {
   return buildLineagePaths(projectRoot, "leader-lineages", lineageId, generation, "leader lineage");
 }
@@ -587,6 +634,7 @@ export async function initializeLeaderLineage(options: {
           lineageId: options.lineageId,
           projectRoot: resolve(options.projectRoot),
           leaderSessionId: options.leaderSessionId,
+          generationSessions: [{ generation: 1, sessionId: options.leaderSessionId }],
           originalObjective: options.originalObjective,
           policy: normalizeLeaderRecyclingPolicy(options.policy),
           currentGeneration: 1,
@@ -646,6 +694,127 @@ export async function findLeaderLineage(
   return matches[0];
 }
 
+/**
+ * Find the most recently updated lineage that historically included `sessionId` in its
+ * `generationSessions` (excluding lineages where `sessionId` is already the active tip).
+ */
+export async function findHistoricalLeaderLineage(
+  projectRoot: string,
+  sessionId: string,
+  onWarning?: (message: string) => void,
+): Promise<HistoricalLeaderLineageMatch | undefined> {
+  const directory = resolve(projectRoot, LEADER_LINEAGES_DIRECTORY);
+  let entries: Dirent[];
+  try {
+    entries = await readdir(directory, { withFileTypes: true });
+  } catch (error) {
+    if (isMissingError(error)) return undefined;
+    throw error;
+  }
+  const matches: HistoricalLeaderLineageMatch[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !SAFE_LINEAGE_ID.test(entry.name)) continue;
+    let lineage: LeaderLineage | undefined;
+    try {
+      lineage = await readLeaderLineage(projectRoot, entry.name);
+    } catch (error) {
+      onWarning?.(`Ignored damaged leader lineage ${entry.name}: ${errorMessage(error)}`);
+      continue;
+    }
+    if (lineage.leaderSessionId === sessionId || !Array.isArray(lineage.generationSessions)) continue;
+    let matchedGeneration: number | undefined;
+    for (const recordEntry of lineage.generationSessions) {
+      if (recordEntry.sessionId !== sessionId) continue;
+      if (matchedGeneration === undefined || recordEntry.generation > matchedGeneration) {
+        matchedGeneration = recordEntry.generation;
+      }
+    }
+    if (matchedGeneration !== undefined) {
+      matches.push({ lineage, generation: matchedGeneration });
+    }
+  }
+  matches.sort((a, b) => b.lineage.updatedAt.localeCompare(a.lineage.updatedAt));
+  return matches[0];
+}
+
+/**
+ * Fork a new active leader lineage starting at `generation` when a user rolls back to (or forks)
+ * a superseded leader session and performs a new write operation (handoff or budget expansion).
+ * Leaves the ancestor lineage directory and its handoff artifacts untouched.
+ */
+export async function forkLeaderLineage(options: {
+  projectRoot: string;
+  lineageId: string;
+  leaderSessionId: string;
+  generation: number;
+  originalObjective: string;
+  policy: LeaderRecyclingPolicyInput;
+  sourceLineage?: LeaderLineage;
+  parentLineageId?: string;
+}): Promise<LeaderLineage> {
+  if (!Number.isInteger(options.generation) || options.generation < 1) {
+    throw new Error("Pi Agent Swarm forked leader lineage generation must be a positive integer");
+  }
+  const replacementCount = options.generation - 1;
+  const normalizedInputPolicy = normalizeLeaderRecyclingPolicy(options.policy);
+  let effectiveMax = mergeLeaderMaxReplacements(
+    normalizedInputPolicy.maxReplacements,
+    options.sourceLineage?.policy.maxReplacements,
+  );
+  if (effectiveMax !== null && effectiveMax < replacementCount) {
+    effectiveMax = replacementCount > MAX_LEADER_REPLACEMENTS ? null : replacementCount;
+  }
+  const effectivePolicy: LeaderRecyclingPolicy = {
+    ...normalizedInputPolicy,
+    maxReplacements: effectiveMax,
+  };
+  const ancestorHistory = (options.sourceLineage?.generationSessions ?? []).filter(
+    (item) => item.generation < options.generation,
+  );
+  const generationSessions = mergeGenerationSessions(ancestorHistory, [
+    { generation: options.generation, sessionId: options.leaderSessionId },
+  ]);
+  const budgetOverrides = options.sourceLineage?.budgetOverrides?.map((item) => ({ ...item }));
+  const rawParentId = options.sourceLineage?.lineageId ?? options.parentLineageId;
+  const parentLineageId = rawParentId && SAFE_LINEAGE_ID.test(rawParentId) ? rawParentId : undefined;
+  const paths = leaderLineagePaths(options.projectRoot, options.lineageId, options.generation);
+  return withLineageLock(
+    options.projectRoot,
+    options.lineageId,
+    async () => {
+      const existing = await readLeaderLineageOptional(options.projectRoot, options.lineageId);
+      if (existing) return existing;
+      const lineage = validateLeaderLineage(
+        {
+          schemaVersion: 1,
+          lineageId: options.lineageId,
+          projectRoot: resolve(options.projectRoot),
+          leaderSessionId: options.leaderSessionId,
+          generationSessions,
+          ...(parentLineageId ? { parentLineageId } : {}),
+          branchedFromGeneration: options.generation,
+          branchedFromSessionId: options.leaderSessionId,
+          originalObjective: options.originalObjective,
+          policy: effectivePolicy,
+          currentGeneration: options.generation,
+          replacementCount,
+          state: "active",
+          autoFailures: 0,
+          autoCircuitOpen: false,
+          ...(budgetOverrides && budgetOverrides.length > 0 ? { budgetOverrides } : {}),
+          updatedAt: new Date().toISOString(),
+        },
+        options.projectRoot,
+        options.lineageId,
+      );
+      await ensureStorageRoot(paths);
+      await atomicJson(paths.lineagePath, lineage, "leader lineage");
+      return lineage;
+    },
+    paths,
+  );
+}
+
 export async function readLeaderLineage(projectRoot: string, lineageId: string): Promise<LeaderLineage> {
   const paths = leaderLineagePaths(projectRoot, lineageId, 1);
   const value = JSON.parse(await readFile(paths.lineagePath, "utf8")) as unknown;
@@ -659,7 +828,17 @@ export async function updateLeaderLineage(
   patch: Record<string, unknown>,
   expected: { generation?: number; state?: LeaderLineageState } = {},
 ): Promise<LeaderLineage> {
-  for (const key of ["state", "currentGeneration", "replacementCount", "policy", "budgetOverrides"]) {
+  for (const key of [
+    "state",
+    "currentGeneration",
+    "replacementCount",
+    "policy",
+    "budgetOverrides",
+    "generationSessions",
+    "parentLineageId",
+    "branchedFromGeneration",
+    "branchedFromSessionId",
+  ]) {
     if (key in patch) throw new Error(`Pi Agent Swarm leader metadata update must not change ${key}`);
   }
   const paths = leaderLineagePaths(projectRoot, lineageId, 1);
@@ -790,12 +969,23 @@ export async function transitionLeaderLineage(
       const advances = existing.state === "replacing" && nextState === "active";
       const currentGeneration = existing.currentGeneration + (advances ? 1 : 0);
       const replacementCount = existing.replacementCount + (advances ? 1 : 0);
+      const nextLeaderSessionId =
+        options.patch && typeof options.patch.leaderSessionId === "string"
+          ? options.patch.leaderSessionId
+          : existing.leaderSessionId;
+      const generationSessions = advances
+        ? mergeGenerationSessions(existing.generationSessions, [
+            { generation: existing.currentGeneration, sessionId: existing.leaderSessionId },
+            { generation: currentGeneration, sessionId: nextLeaderSessionId },
+          ])
+        : existing.generationSessions;
       const updated = validateLeaderLineage(
         {
           ...existing,
           ...(options.patch ?? {}),
           lineageId,
           projectRoot: resolve(projectRoot),
+          ...(generationSessions ? { generationSessions } : {}),
           currentGeneration,
           replacementCount,
           state: nextState,
@@ -936,6 +1126,48 @@ function validateLeaderLineage(value: unknown, projectRoot: string, lineageId: s
       }
     }
   }
+  if (lineage.generationSessions !== undefined) {
+    if (!Array.isArray(lineage.generationSessions)) {
+      throw new Error("Pi Agent Swarm leader lineage generationSessions must be an array");
+    }
+    for (const item of lineage.generationSessions) {
+      const entry = asRecord(item);
+      if (
+        !entry ||
+        !Number.isInteger(entry.generation) ||
+        (entry.generation as number) < 1 ||
+        (entry.generation as number) > (lineage.currentGeneration as number) ||
+        typeof entry.sessionId !== "string" ||
+        entry.sessionId.trim().length === 0 ||
+        Buffer.byteLength(entry.sessionId, "utf8") > 256
+      ) {
+        throw new Error("Pi Agent Swarm leader lineage generationSessions entry is invalid");
+      }
+    }
+  }
+  if (lineage.parentLineageId !== undefined) {
+    if (typeof lineage.parentLineageId !== "string" || !SAFE_LINEAGE_ID.test(lineage.parentLineageId)) {
+      throw new Error("Pi Agent Swarm leader lineage parentLineageId is invalid");
+    }
+  }
+  if (lineage.branchedFromGeneration !== undefined) {
+    if (
+      !Number.isInteger(lineage.branchedFromGeneration) ||
+      (lineage.branchedFromGeneration as number) < 1 ||
+      (lineage.branchedFromGeneration as number) > (lineage.currentGeneration as number)
+    ) {
+      throw new Error("Pi Agent Swarm leader lineage branchedFromGeneration is invalid");
+    }
+  }
+  if (lineage.branchedFromSessionId !== undefined) {
+    if (
+      typeof lineage.branchedFromSessionId !== "string" ||
+      lineage.branchedFromSessionId.trim().length === 0 ||
+      Buffer.byteLength(lineage.branchedFromSessionId, "utf8") > 256
+    ) {
+      throw new Error("Pi Agent Swarm leader lineage branchedFromSessionId is invalid");
+    }
+  }
   if (lineage.currentHandoffPath !== undefined) {
     assertLineageHandoffPath(
       leaderLineagePaths(projectRoot, lineageId, 1).lineageDirectory,
@@ -950,6 +1182,24 @@ function validateLeaderLineage(value: unknown, projectRoot: string, lineageId: s
   }
   if (typeof lineage.updatedAt !== "string") throw new Error("Pi Agent Swarm leader lineage update time is invalid");
   return { ...lineage, policy } as unknown as LeaderLineage;
+}
+
+function mergeGenerationSessions(
+  existing: readonly LeaderGenerationSessionRecord[] | undefined,
+  additions: readonly LeaderGenerationSessionRecord[],
+): LeaderGenerationSessionRecord[] {
+  const byGeneration = new Map<number, string>();
+  for (const item of existing ?? []) {
+    byGeneration.set(item.generation, item.sessionId);
+  }
+  for (const item of additions) {
+    if (item.sessionId.trim().length > 0) {
+      byGeneration.set(item.generation, item.sessionId);
+    }
+  }
+  return [...byGeneration.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([generation, sessionId]) => ({ generation, sessionId }));
 }
 
 async function readLeaderLineageOptional(projectRoot: string, lineageId: string): Promise<LeaderLineage | undefined> {

@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { chmod, link, lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { isMissingError, isRecord, writeFileAtomic } from "./internal-utils.js";
 import type { ProfileResourceSpec } from "./profiles.js";
@@ -12,7 +12,17 @@ export interface ResourceLeaseRecord {
   leaseId: string;
   lineageId?: string;
   sessionId?: string;
+  workerPid?: number;
+  workerName?: string;
+  workerCwd?: string;
   acquiredAt: string;
+}
+
+export interface BoundWorkerMetadata {
+  workerPid: number;
+  sessionId?: string;
+  workerName?: string;
+  workerCwd?: string;
 }
 
 export interface AcquiredResourceLease {
@@ -113,6 +123,47 @@ export class ResourceLeaseManager {
     await this.releaseMany(all);
   }
 
+  async bindWorker(leases: readonly AcquiredResourceLease[], worker: BoundWorkerMetadata): Promise<void> {
+    if (!Number.isInteger(worker.workerPid) || worker.workerPid <= 0) return;
+    for (const lease of leases) {
+      const lockState = await this.readLockState(lease.lockPath);
+      if (lockState.status !== "valid" || lockState.record.leaseId !== lease.leaseId) {
+        continue;
+      }
+      const updated: ResourceLeaseRecord = {
+        ...lockState.record,
+        workerPid: worker.workerPid,
+        ...(worker.sessionId ? { sessionId: worker.sessionId } : {}),
+        ...(worker.workerName ? { workerName: worker.workerName } : {}),
+        ...(worker.workerCwd ? { workerCwd: worker.workerCwd } : {}),
+      };
+      await this.writeLockAtomically(lease.lockPath, updated);
+    }
+  }
+
+  async releaseBySessionId(sessionId: string): Promise<number> {
+    if (!sessionId) return 0;
+    let entries: string[];
+    try {
+      entries = await readdir(this.baseDirectory);
+    } catch (error) {
+      if (isMissingError(error)) return 0;
+      throw error;
+    }
+    let released = 0;
+    for (const name of entries) {
+      if (!name.startsWith("res-") || !name.endsWith(".lock")) continue;
+      const lockPath = join(this.baseDirectory, name);
+      const lockState = await this.readLockState(lockPath);
+      if (lockState.status !== "valid" || lockState.record.sessionId !== sessionId) continue;
+      const rec = lockState.record;
+      this.heldByLeaseId.delete(`${rec.leaseId}:${rec.resourceId}:${rec.slot}`);
+      await rm(lockPath, { force: true }).catch(() => undefined);
+      released += 1;
+    }
+    return released;
+  }
+
   private async acquireSingle(
     spec: ProfileResourceSpec,
     owner: { leaseId: string; lineageId?: string; sessionId?: string },
@@ -165,20 +216,38 @@ export class ResourceLeaseManager {
         return this.registerHeldLease(owner, spec.id, slot, lockPath, existing.leaseId);
       }
 
-      if (!this.isProcessAlive(existing.ownerPid)) {
+      if (!this.isLeaseRecordAlive(existing)) {
         await rm(lockPath, { force: true }).catch(() => undefined);
         if (await this.tryCreateExclusive(lockPath, record)) {
           return this.registerHeldLease(owner, spec.id, slot, lockPath);
         }
       }
 
-      lastHolderDesc = `pid=${existing.ownerPid}, lease=${existing.leaseId}${existing.lineageId ? `, lineage=${existing.lineageId}` : ""}`;
+      lastHolderDesc = this.formatHolderDescription(existing);
     }
 
     throw new ResourceLeaseConflictError(
       spec.id,
       `Resource "${spec.id}" (concurrency=${spec.concurrency}) is currently leased by ${lastHolderDesc}. Finish or retire the active writable worker before spawning another writable worker for this resource (read-only reviewers do not require this lease).`,
     );
+  }
+
+  private isLeaseRecordAlive(record: ResourceLeaseRecord): boolean {
+    if (typeof record.workerPid === "number" && Number.isInteger(record.workerPid) && record.workerPid > 0) {
+      return this.isProcessAlive(record.workerPid);
+    }
+    return this.isProcessAlive(record.ownerPid);
+  }
+
+  private formatHolderDescription(existing: ResourceLeaseRecord): string {
+    const parts: string[] = [];
+    if (existing.workerName) parts.push(`worker="${existing.workerName}"`);
+    if (typeof existing.workerPid === "number") parts.push(`workerPid=${existing.workerPid}`);
+    if (existing.workerCwd) parts.push(`cwd=${existing.workerCwd}`);
+    parts.push(`${typeof existing.workerPid === "number" ? "leadPid" : "pid"}=${existing.ownerPid}`);
+    parts.push(`lease=${existing.leaseId}`);
+    if (existing.lineageId) parts.push(`lineage=${existing.lineageId}`);
+    return parts.join(", ");
   }
 
   private registerHeldLease(
@@ -268,6 +337,11 @@ export class ResourceLeaseManager {
           leaseId: rec.leaseId,
           ...(typeof rec.lineageId === "string" ? { lineageId: rec.lineageId } : {}),
           ...(typeof rec.sessionId === "string" ? { sessionId: rec.sessionId } : {}),
+          ...(typeof rec.workerPid === "number" && Number.isInteger(rec.workerPid) && rec.workerPid > 0
+            ? { workerPid: rec.workerPid }
+            : {}),
+          ...(typeof rec.workerName === "string" ? { workerName: rec.workerName } : {}),
+          ...(typeof rec.workerCwd === "string" ? { workerCwd: rec.workerCwd } : {}),
           acquiredAt: typeof rec.acquiredAt === "string" ? rec.acquiredAt : "",
         },
       };

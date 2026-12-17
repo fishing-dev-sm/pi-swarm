@@ -167,7 +167,7 @@ const LEAD_MCP_TOOLS = [
   {
     name: "swarm_catalog",
     description:
-      "Inspect live vertical capability profiles configured in this environment, project hints, and concrete models across Pi and agy pools (including recent sawQuota flags).",
+      "Inspect live vertical capability profiles configured in this environment, project hints, and concrete models across Pi and agy pools (including recent sawQuota/authError availability flags).",
     inputSchema: {
       type: "object",
       properties: {},

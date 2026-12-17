@@ -20,18 +20,24 @@ import {
 } from "./leader-handoff-bridge.js";
 import {
   analyzeSessionBranch,
+  buildLeaderBudgetExhaustedAdvisory,
   buildLeaderHandoffAdvisory,
   evaluateLeaderRecyclingGate,
+  findHistoricalLeaderLineage,
   findLeaderLineage,
+  forkLeaderLineage,
   initializeLeaderLineage,
   isReplacementBudgetExhausted,
+  isSafeLeaderLineageId,
   type LeaderBudgetOverrideInput,
   type LeaderBudgetOverrideRecord,
   type LeaderBudgetOverrideSource,
   type LeaderHandoffContent,
+  type LeaderLineage,
   type LeaderMaxReplacements,
   type LeaderRecyclingPolicy,
   type LeaderSessionAnalysis,
+  MAX_LEADER_REPLACEMENTS,
   mergeLeaderMaxReplacements,
   overrideLeaderLineageBudget,
   publishLeaderHandoff,
@@ -153,6 +159,21 @@ export interface LeaderBudgetStatus {
   overridesCount: number;
 }
 
+export interface ResolvedSessionLeaderLineage {
+  /** Active or ancestor lineage record on disk, if still present and readable. */
+  lineage?: LeaderLineage;
+  /** Lineage identifier from active/historical lineage or session handoff origin. */
+  lineageId?: string;
+  /** 1-based generation of this session (not the superseded tip of an ancestor lineage). */
+  generation: number;
+  /** Completed replacements leading up to this session (`generation - 1`). */
+  replacementCount: number;
+  /** Effective replacement cap for this session under current settings and ancestor policy. */
+  effectiveMaxReplacements: LeaderMaxReplacements;
+  /** True when this session is a rolled-back or forked ancestor rather than the active tip of `lineage`. */
+  isHistoricalBranch: boolean;
+}
+
 export interface ExpandLeaderBudgetResult extends LeaderBudgetStatus {
   lineageId: string;
   previousMaxReplacements: LeaderMaxReplacements;
@@ -189,6 +210,19 @@ type AdvisoryPrompt = {
   priority: "normal" | "high";
 };
 
+type BudgetExhaustedEscalation = {
+  key: string;
+  currentGeneration: number;
+  maxGenerations: number;
+  trigger: "context_pressure" | "post_timeout";
+  signals: string[];
+  inFlightWorkerCount: number;
+};
+
+type AdvisoryDecision =
+  | { kind: "handoff"; advisory: AdvisoryPrompt }
+  | { kind: "budget_exhausted"; escalation: BudgetExhaustedEscalation };
+
 type NotifyContext = {
   ui: { notify(message: string, level: "info" | "warning" | "error"): void };
 };
@@ -208,6 +242,8 @@ export class LeaderRuntime {
   private turnDeferEligible = false;
   private turnDeferred: SwarmMessage[] = [];
   private readonly advisoryMilestones = new Map<string, AdvisoryMilestones>();
+  /** One-shot deduplication for budget-exhausted escalation notices per lineage generation + cap. */
+  private readonly budgetExhaustedNotified = new Set<string>();
   private handoffBatch?: { handoffCallId?: string; mixed: boolean };
   private applying = false;
   /** The replacement already started its successor: the predecessor guard no longer applies. */
@@ -256,6 +292,7 @@ export class LeaderRuntime {
     this.postTimeoutAdvisoryDispatched = false;
     this.autoCircuitWarningShown = false;
     this.advisoryMilestones.clear();
+    this.budgetExhaustedNotified.clear();
     this.handoffBatch = undefined;
     this.applying = false;
     this.successorStarted = false;
@@ -271,12 +308,23 @@ export class LeaderRuntime {
     const config = this.settings.get().settings.leaderRecycling;
     // Automatic handoff is requested only at agent_settled, after the triggering user turn is durable.
     if (config.mode === "auto") return undefined;
-    const advisory = await this.createAdvisory(ctx);
-    if (!advisory) return undefined;
+    const decision = await this.createAdvisoryDecision(ctx);
+    if (!decision) return undefined;
+    if (decision.kind === "budget_exhausted") {
+      const content = this.prepareBudgetExhaustedEscalation(ctx, decision.escalation);
+      if (!content) return undefined;
+      return {
+        message: {
+          customType: LEADER_ADVISORY_CUSTOM_TYPE,
+          content,
+          display: false,
+        },
+      };
+    }
     return {
       message: {
         customType: LEADER_ADVISORY_CUSTOM_TYPE,
-        content: advisory.content,
+        content: decision.advisory.content,
         display: false,
       },
     };
@@ -416,7 +464,9 @@ export class LeaderRuntime {
     const sessionId = ctx.sessionManager.getSessionId();
     const activeExternal = this.host.leaderSnapshot(ctx).externalRuntime;
     const handoffToolName = activeExternal ? "swarm_leader_handoff" : "leader_handoff";
-    let advisory = await this.createAdvisory(ctx);
+    const decision = await this.createAdvisoryDecision(ctx);
+    let advisory = decision?.kind === "handoff" ? decision.advisory : undefined;
+    let budgetEscalation = decision?.kind === "budget_exhausted" ? decision.escalation : undefined;
     if (!advisory && this.host.isPostTimeoutHandoffPending?.(ctx) && !this.postTimeoutAdvisoryDispatched) {
       const canRecycle = await this.canRecycleLeader(ctx);
       if (canRecycle && this.isCurrent(ctx, sessionId) && !this.staged && !this.applying) {
@@ -429,9 +479,29 @@ export class LeaderRuntime {
             "End this leader generation cleanly and hand off to a fresh successor session before starting a new mission countdown.",
           ].join("\n"),
         };
+      } else if (!budgetEscalation && this.isCurrent(ctx, sessionId) && !this.staged && !this.applying) {
+        budgetEscalation = await this.evaluatePostTimeoutBudgetExhausted(ctx, sessionId);
       }
     }
-    if (!advisory || !this.isCurrent(ctx, sessionId) || this.staged || this.applying) return;
+    if (!this.isCurrent(ctx, sessionId) || this.staged || this.applying) return;
+    if (!advisory) {
+      if (!budgetEscalation) return;
+      const escalationContent = this.prepareBudgetExhaustedEscalation(ctx, budgetEscalation);
+      if (!escalationContent) return;
+      // Do NOT set autoResponsePending here: asking the user for budget authorization is not a failed handoff.
+      const dispatch = setTimeout(() => {
+        if (this.autoDispatch === dispatch) this.autoDispatch = undefined;
+        if (!this.isCurrent(ctx, sessionId) || this.staged || this.applying) return;
+        try {
+          this.deliverAdvisoryPrompt(ctx, escalationContent);
+        } catch (error) {
+          this.notify(ctx, `Could not deliver leader budget-exhausted escalation: ${errorMessage(error)}`, "warning");
+        }
+      }, 0);
+      if (this.autoDispatch) clearTimeout(this.autoDispatch);
+      this.autoDispatch = dispatch;
+      return;
+    }
     const automatic = `${advisory.content}\n\nAutomatic leader recycling is enabled. Call ${handoffToolName} now with all ten sections; do not answer the user first.`;
     const dispatch = setTimeout(() => {
       if (this.autoDispatch === dispatch) this.autoDispatch = undefined;
@@ -449,39 +519,105 @@ export class LeaderRuntime {
     this.autoDispatch = dispatch;
   }
 
+  /**
+   * Resolves the lineage and real generation of the current session across:
+   * 1. Active tip ownership (`lineage.leaderSessionId === sessionId`),
+   * 2. Recorded historical ownership (`lineage.generationSessions`), and
+   * 3. Legacy/forked session branch handoff markers (`pi-agent-swarm:leader-handoff`).
+   */
+  async resolveSessionLineage(ctx: ExtensionContext): Promise<ResolvedSessionLeaderLineage | undefined> {
+    const sessionId = ctx.sessionManager.getSessionId();
+    const configuredMax = this.settings.get().settings.leaderRecycling.maxReplacements;
+    const active = await this.findCurrentLineage(ctx, sessionId);
+    if (!this.isCurrent(ctx, sessionId)) return undefined;
+    if (active) {
+      return {
+        lineage: active,
+        lineageId: active.lineageId,
+        generation: active.currentGeneration,
+        replacementCount: active.replacementCount,
+        effectiveMaxReplacements: mergeLeaderMaxReplacements(configuredMax, active.policy.maxReplacements),
+        isHistoricalBranch: false,
+      };
+    }
+    const historical = await findHistoricalLeaderLineage(ctx.cwd, sessionId, (message) =>
+      this.notify(ctx, message, "warning"),
+    );
+    if (!this.isCurrent(ctx, sessionId)) return undefined;
+    if (historical) {
+      return {
+        lineage: historical.lineage,
+        lineageId: historical.lineage.lineageId,
+        generation: historical.generation,
+        replacementCount: historical.generation - 1,
+        effectiveMaxReplacements: mergeLeaderMaxReplacements(configuredMax, historical.lineage.policy.maxReplacements),
+        isHistoricalBranch: true,
+      };
+    }
+    const origin = readSessionHandoffOrigin(ctx);
+    if (!origin) return undefined;
+    let ancestor: LeaderLineage | undefined;
+    try {
+      ancestor = await readLeaderLineage(ctx.cwd, origin.lineageId);
+    } catch {
+      ancestor = undefined;
+    }
+    if (!this.isCurrent(ctx, sessionId)) return undefined;
+    const replacementCount = origin.generation - 1;
+    let effectiveMax = mergeLeaderMaxReplacements(configuredMax, ancestor?.policy.maxReplacements);
+    if (effectiveMax !== null && effectiveMax < replacementCount) {
+      effectiveMax = replacementCount > MAX_LEADER_REPLACEMENTS ? null : replacementCount;
+    }
+    return {
+      ...(ancestor ? { lineage: ancestor } : {}),
+      lineageId: ancestor?.lineageId ?? origin.lineageId,
+      generation: origin.generation,
+      replacementCount,
+      effectiveMaxReplacements: effectiveMax,
+      isHistoricalBranch: true,
+    };
+  }
+
   /** True when leader recycling is enabled, persisted, within replacement budget, and not circuit-broken. */
   async canRecycleLeader(ctx: ExtensionContext): Promise<boolean> {
     const config = this.settings.get().settings.leaderRecycling;
     if (!config.enabled || !this.host.leaderSnapshot(ctx).isLead || !ctx.sessionManager.getSessionFile()) return false;
     const sessionId = ctx.sessionManager.getSessionId();
-    const lineage = await this.findCurrentLineage(ctx, sessionId);
+    const resolved = await this.resolveSessionLineage(ctx);
     if (!this.isCurrent(ctx, sessionId)) return false;
-    if (lineage) {
-      const effectiveMax = mergeLeaderMaxReplacements(config.maxReplacements, lineage.policy.maxReplacements);
-      if (isReplacementBudgetExhausted(lineage.replacementCount, effectiveMax)) return false;
-      if (config.mode === "auto" && (lineage.autoCircuitOpen || (lineage.autoFailures ?? 0) >= 3)) return false;
+    if (resolved) {
+      if (isReplacementBudgetExhausted(resolved.replacementCount, resolved.effectiveMaxReplacements)) return false;
+      if (
+        !resolved.isHistoricalBranch &&
+        resolved.lineage &&
+        config.mode === "auto" &&
+        (resolved.lineage.autoCircuitOpen || (resolved.lineage.autoFailures ?? 0) >= 3)
+      ) {
+        return false;
+      }
     }
     return true;
   }
 
   async getBudgetStatus(ctx: ExtensionContext): Promise<LeaderBudgetStatus> {
     const config = this.settings.get().settings.leaderRecycling;
-    const sessionId = ctx.sessionManager.getSessionId();
-    const lineage = ctx.sessionManager.getSessionFile() ? await this.findCurrentLineage(ctx, sessionId) : undefined;
-    const currentGeneration = lineage?.currentGeneration ?? 1;
-    const replacementCount = lineage?.replacementCount ?? 0;
+    const resolved = ctx.sessionManager.getSessionFile() ? await this.resolveSessionLineage(ctx) : undefined;
+    const currentGeneration = resolved?.generation ?? 1;
+    const replacementCount = resolved?.replacementCount ?? 0;
     const maxReplacements = config.enabled
-      ? mergeLeaderMaxReplacements(config.maxReplacements, lineage?.policy.maxReplacements)
+      ? resolved
+        ? resolved.effectiveMaxReplacements
+        : config.maxReplacements
       : null;
     return {
       enabled: config.enabled,
       mode: config.mode,
-      ...(lineage ? { lineageId: lineage.lineageId } : {}),
+      ...(resolved?.lineageId ? { lineageId: resolved.lineageId } : {}),
       currentGeneration,
       replacementCount,
       maxReplacements,
       ...budgetStatusDerived(maxReplacements, replacementCount),
-      overridesCount: lineage?.budgetOverrides?.length ?? 0,
+      overridesCount: resolved?.lineage?.budgetOverrides?.length ?? 0,
     };
   }
 
@@ -515,6 +651,7 @@ export class LeaderRuntime {
     });
     this.assertCurrent(ctx, sessionId);
     this.advisoryMilestones.clear();
+    this.budgetExhaustedNotified.clear();
     this.notifyBudgetChanged(ctx, updated, record);
     const maxReplacements = updated.policy.maxReplacements;
     return {
@@ -601,6 +738,19 @@ export class LeaderRuntime {
     // Validate before creating or transitioning durable state; invalid model content must leave the lineage active.
     validateLeaderHandoffContent(handedContent, ctx.cwd);
 
+    if (!budgetOverride) {
+      const precheck = await this.resolveSessionLineage(ctx);
+      this.assertCurrent(ctx, previousSessionId);
+      if (
+        precheck?.isHistoricalBranch &&
+        isReplacementBudgetExhausted(precheck.replacementCount, precheck.effectiveMaxReplacements)
+      ) {
+        throw new Error(
+          "Leader replacement budget is exhausted. After explicit user authorization, expand via leader_budget / budgetOverride (choosing a justified finite cap, or unlimited only if the user explicitly authorized unlimited iterations) or ask the user to run /swarm handoff --override.",
+        );
+      }
+    }
+
     let lineage = await this.ensureLineage(ctx, previousSessionId, content.originalObjective, policy);
     // A reload/reset can abandon the in-memory bridge after durable publication started.
     // Fail that orphaned attempt and reuse its lineage so replacementCount cannot be reset.
@@ -631,6 +781,8 @@ export class LeaderRuntime {
       });
       this.assertCurrent(ctx, previousSessionId);
       lineage = expanded;
+      this.advisoryMilestones.clear();
+      this.budgetExhaustedNotified.clear();
       this.notifyBudgetChanged(ctx, expanded, record);
     }
     const effectivePolicy: LeaderRecyclingPolicy = {
@@ -1102,7 +1254,7 @@ export class LeaderRuntime {
     }
   }
 
-  private async createAdvisory(ctx: ExtensionContext): Promise<AdvisoryPrompt | undefined> {
+  private async createAdvisoryDecision(ctx: ExtensionContext): Promise<AdvisoryDecision | undefined> {
     const config = this.settings.get().settings.leaderRecycling;
     if (!config.enabled || !this.host.leaderSnapshot(ctx).isLead || this.staged || this.applying) return undefined;
     if (!ctx.sessionManager.getSessionFile()) return undefined;
@@ -1129,24 +1281,54 @@ export class LeaderRuntime {
       if (!shouldAnalyzeLeaderBranch(branch, usage, policy)) return undefined;
       analysis = analyzeSessionBranch(branch, usage);
     }
-    const lineage = await this.findCurrentLineage(ctx, sessionId);
+    const resolved = await this.resolveSessionLineage(ctx);
     if (!this.isCurrent(ctx, sessionId)) return undefined;
-    if (config.mode === "auto" && (lineage?.autoCircuitOpen || (lineage?.autoFailures ?? 0) >= 3)) {
+    if (
+      !resolved?.isHistoricalBranch &&
+      config.mode === "auto" &&
+      (resolved?.lineage?.autoCircuitOpen || (resolved?.lineage?.autoFailures ?? 0) >= 3)
+    ) {
       return undefined;
     }
     const effectivePolicy: LeaderRecyclingPolicy = {
       ...policy,
-      maxReplacements: mergeLeaderMaxReplacements(policy.maxReplacements, lineage?.policy.maxReplacements),
+      maxReplacements: resolved ? resolved.effectiveMaxReplacements : policy.maxReplacements,
     };
-    const snapshot = { ...analysis, replacementCount: lineage?.replacementCount ?? 0 };
-    const hasReplaced = (lineage?.replacementCount ?? 0) > 0;
+    const snapshot = { ...analysis, replacementCount: resolved?.replacementCount ?? 0 };
+    const hasReplaced = (resolved?.replacementCount ?? 0) > 0;
     // A draft/failed lineage never replaced this branch and must not impose a successor-only cooldown.
     const gate = evaluateLeaderRecyclingGate(snapshot, effectivePolicy, {
       turnsSinceReplacement: hasReplaced ? analysis.completedTurns : Number.MAX_SAFE_INTEGER,
       tokensSinceReplacement: hasReplaced ? analysis.contextTokens : Number.MAX_SAFE_INTEGER,
     });
-    const generationKey = hasReplaced ? `${lineage?.lineageId}:${lineage?.currentGeneration}` : "new:1";
-    if (!gate.armed) return undefined;
+    const generationKey = hasReplaced ? `${resolved?.lineageId ?? "detached"}:${resolved?.generation ?? 1}` : "new:1";
+    const pending = this.host.leaderSnapshot(ctx).pendingKickoffIds.length;
+    if (!gate.armed) {
+      if (
+        resolved &&
+        effectivePolicy.maxReplacements !== null &&
+        gate.reason.includes("replacement_budget_exhausted") &&
+        !gate.reason.some((item) => ["context_tokens_unknown", "cooldown_turns", "cooldown_tokens"].includes(item))
+      ) {
+        const pressureSignals = gate.reason.filter(
+          (item) => item !== "replacement_budget_exhausted" && item !== "below_handoff_thresholds",
+        );
+        if (pressureSignals.length > 0) {
+          return {
+            kind: "budget_exhausted",
+            escalation: {
+              key: `${resolved.lineageId ?? "detached"}:${resolved.generation}:${effectivePolicy.maxReplacements}`,
+              currentGeneration: resolved.generation,
+              maxGenerations: effectivePolicy.maxReplacements + 1,
+              trigger: "context_pressure",
+              signals: pressureSignals,
+              inFlightWorkerCount: pending,
+            },
+          };
+        }
+      }
+      return undefined;
+    }
     const previous = this.advisoryMilestones.get(generationKey) ?? {
       soft: false,
       highWater: false,
@@ -1160,34 +1342,113 @@ export class LeaderRuntime {
       highWater: previous.highWater || gate.priority === "high",
       compactionCount: analysis.compactionCount,
     });
-    const pending = this.host.leaderSnapshot(ctx).pendingKickoffIds.length;
     return {
-      content: buildLeaderHandoffAdvisory({
-        gate,
-        snapshot,
-        maxReplacements: effectivePolicy.maxReplacements,
-        inFlightWorkerCount: pending,
-      }),
-      priority: gate.priority,
+      kind: "handoff",
+      advisory: {
+        content: buildLeaderHandoffAdvisory({
+          gate,
+          snapshot,
+          maxReplacements: effectivePolicy.maxReplacements,
+          inFlightWorkerCount: pending,
+        }),
+        priority: gate.priority,
+      },
     };
+  }
+
+  private async evaluatePostTimeoutBudgetExhausted(
+    ctx: ExtensionContext,
+    sessionId: string,
+  ): Promise<BudgetExhaustedEscalation | undefined> {
+    const config = this.settings.get().settings.leaderRecycling;
+    if (!config.enabled || !this.host.leaderSnapshot(ctx).isLead || !ctx.sessionManager.getSessionFile()) {
+      return undefined;
+    }
+    const resolved = await this.resolveSessionLineage(ctx);
+    if (!this.isCurrent(ctx, sessionId) || !resolved) return undefined;
+    if (
+      !resolved.isHistoricalBranch &&
+      config.mode === "auto" &&
+      (resolved.lineage?.autoCircuitOpen || (resolved.lineage?.autoFailures ?? 0) >= 3)
+    ) {
+      return undefined;
+    }
+    const effectiveMax = resolved.effectiveMaxReplacements;
+    if (effectiveMax === null || !isReplacementBudgetExhausted(resolved.replacementCount, effectiveMax)) {
+      return undefined;
+    }
+    return {
+      key: `${resolved.lineageId ?? "detached"}:${resolved.generation}:${effectiveMax}`,
+      currentGeneration: resolved.generation,
+      maxGenerations: effectiveMax + 1,
+      trigger: "post_timeout",
+      signals: ["mission_timeout"],
+      inFlightWorkerCount: this.host.leaderSnapshot(ctx).pendingKickoffIds.length,
+    };
+  }
+
+  private prepareBudgetExhaustedEscalation(
+    ctx: ExtensionContext,
+    escalation: BudgetExhaustedEscalation,
+  ): string | undefined {
+    if (this.budgetExhaustedNotified.has(escalation.key)) return undefined;
+    this.budgetExhaustedNotified.add(escalation.key);
+    const activeExternal = this.host.leaderSnapshot(ctx).externalRuntime;
+    const busToolName = activeExternal ? "swarm_bus" : "session_bus";
+    const handoffToolName = activeExternal ? "swarm_leader_handoff" : "leader_handoff";
+    this.notify(
+      ctx,
+      `Leader generation budget reached G${escalation.currentGeneration}/${escalation.maxGenerations}. Reply to authorize more generations or run /swarm handoff --override (+N | unlimited).`,
+      "warning",
+    );
+    return buildLeaderBudgetExhaustedAdvisory({
+      currentGeneration: escalation.currentGeneration,
+      maxGenerations: escalation.maxGenerations,
+      trigger: escalation.trigger,
+      signals: escalation.signals,
+      inFlightWorkerCount: escalation.inFlightWorkerCount,
+      busToolName,
+      handoffToolName,
+    });
   }
 
   private async noteAutoFailure(ctx: ExtensionContext, reason: string, knownLineageId?: string): Promise<void> {
     if (this.settings.get().settings.leaderRecycling.mode !== "auto") return;
     const sessionId = ctx.sessionManager.getSessionId();
-    let lineage = knownLineageId
-      ? await readLeaderLineage(ctx.cwd, knownLineageId)
-      : await this.findCurrentLineage(ctx, sessionId);
-    if (!this.isCurrent(ctx, sessionId)) return;
-    if (!lineage) {
-      lineage = await initializeLeaderLineage({
-        projectRoot: ctx.cwd,
-        lineageId: randomLineageId(),
-        leaderSessionId: sessionId,
-        originalObjective: "Continue the active leader objective; the next handoff records its details.",
-        policy: leaderPolicy(this.settings.get().settings.leaderRecycling),
-      });
+    let lineage: LeaderLineage | undefined;
+    if (knownLineageId) {
+      lineage = await readLeaderLineage(ctx.cwd, knownLineageId);
       if (!this.isCurrent(ctx, sessionId)) return;
+    } else {
+      const resolved = await this.resolveSessionLineage(ctx);
+      if (!this.isCurrent(ctx, sessionId)) return;
+      const policy = leaderPolicy(this.settings.get().settings.leaderRecycling);
+      if (resolved?.lineage && !resolved.isHistoricalBranch) {
+        lineage = resolved.lineage;
+      } else if (resolved?.isHistoricalBranch) {
+        lineage = await forkLeaderLineage({
+          projectRoot: ctx.cwd,
+          lineageId: randomLineageId(),
+          leaderSessionId: sessionId,
+          generation: resolved.generation,
+          originalObjective:
+            resolved.lineage?.originalObjective ??
+            "Continue the active leader objective; the next handoff records its details.",
+          policy,
+          ...(resolved.lineage ? { sourceLineage: resolved.lineage } : {}),
+          ...(resolved.lineageId ? { parentLineageId: resolved.lineageId } : {}),
+        });
+        if (!this.isCurrent(ctx, sessionId)) return;
+      } else {
+        lineage = await initializeLeaderLineage({
+          projectRoot: ctx.cwd,
+          lineageId: randomLineageId(),
+          leaderSessionId: sessionId,
+          originalObjective: "Continue the active leader objective; the next handoff records its details.",
+          policy,
+        });
+        if (!this.isCurrent(ctx, sessionId)) return;
+      }
     }
     const autoFailures = (lineage.autoFailures ?? 0) + 1;
     const autoCircuitOpen = autoFailures >= 3;
@@ -1325,18 +1586,39 @@ export class LeaderRuntime {
     originalObjective: string,
     policy: LeaderRecyclingPolicy,
   ) {
-    let lineage = await this.findCurrentLineage(ctx, sessionId);
+    const resolved = await this.resolveSessionLineage(ctx);
     this.assertCurrent(ctx, sessionId);
-    if (!lineage) {
-      lineage = await initializeLeaderLineage({
+    if (resolved?.lineage && !resolved.isHistoricalBranch) {
+      return resolved.lineage;
+    }
+    if (resolved?.isHistoricalBranch) {
+      const forked = await forkLeaderLineage({
         projectRoot: ctx.cwd,
         lineageId: randomLineageId(),
         leaderSessionId: sessionId,
-        originalObjective,
+        generation: resolved.generation,
+        originalObjective: resolved.lineage?.originalObjective ?? originalObjective,
         policy,
+        ...(resolved.lineage ? { sourceLineage: resolved.lineage } : {}),
+        ...(resolved.lineageId ? { parentLineageId: resolved.lineageId } : {}),
       });
       this.assertCurrent(ctx, sessionId);
+      const ancestorSuffix = resolved.lineageId ? ` (${resolved.lineageId})` : "";
+      this.notify(
+        ctx,
+        `Branched leader lineage from G${resolved.generation}${ancestorSuffix} -> ${forked.lineageId}`,
+        "info",
+      );
+      return forked;
     }
+    const lineage = await initializeLeaderLineage({
+      projectRoot: ctx.cwd,
+      lineageId: randomLineageId(),
+      leaderSessionId: sessionId,
+      originalObjective,
+      policy,
+    });
+    this.assertCurrent(ctx, sessionId);
     return lineage;
   }
 
@@ -1378,6 +1660,31 @@ export class LeaderRuntime {
       // Notification failure must not become a fatal replacement callback error.
     }
   }
+}
+
+function readSessionHandoffOrigin(ctx: ExtensionContext): { lineageId: string; generation: number } | undefined {
+  const branch = ctx.sessionManager.getBranch?.();
+  if (!Array.isArray(branch)) return undefined;
+  for (let index = branch.length - 1; index >= 0; index -= 1) {
+    const entry = branch[index] as unknown as Record<string, unknown> | undefined;
+    if (entry?.type !== "custom_message" || entry.customType !== LEADER_HANDOFF_CUSTOM_TYPE) continue;
+    const details = entry.details;
+    if (!details || typeof details !== "object" || Array.isArray(details)) continue;
+    const record = details as Record<string, unknown>;
+    const lineageId = record.lineageId;
+    const predecessorGeneration = record.generation;
+    if (
+      typeof lineageId === "string" &&
+      isSafeLeaderLineageId(lineageId) &&
+      typeof predecessorGeneration === "number" &&
+      Number.isInteger(predecessorGeneration) &&
+      predecessorGeneration >= 1
+    ) {
+      // The injected handoff records the predecessor's generation; this session is its successor (+1).
+      return { lineageId, generation: predecessorGeneration + 1 };
+    }
+  }
+  return undefined;
 }
 
 function appendInFlightEvidence(currentState: string, evidence: string): string {

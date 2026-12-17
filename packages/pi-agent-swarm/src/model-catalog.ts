@@ -31,6 +31,24 @@ export interface ExternalRuntimeSnapshot {
   updatedAt: number;
 }
 
+export type ModelUnavailableReason = "quota_exhausted" | "auth_error";
+
+export interface ModelUnavailableRecord {
+  reason: ModelUnavailableReason;
+  at: number;
+}
+
+export interface ModelTransientWarningRecord {
+  reason: "rate_limited" | "provider_error";
+  at: number;
+}
+
+export interface ModelAvailabilityState {
+  unavailableByModel?: ReadonlyMap<string, ModelUnavailableRecord>;
+  unavailableByProvider?: ReadonlyMap<string, ModelUnavailableRecord>;
+  transientWarningByModel?: ReadonlyMap<string, ModelTransientWarningRecord>;
+}
+
 export interface ModelCatalogEntry {
   modelRef: string;
   engine: SwarmEngineKind;
@@ -39,6 +57,9 @@ export interface ModelCatalogEntry {
   contextWindow?: number;
   localFree?: boolean;
   sawQuota?: boolean;
+  sawAuthError?: boolean;
+  unavailableReason?: ModelUnavailableReason;
+  transientWarning?: "rate_limited" | "provider_error";
 }
 
 export interface ModelCatalogSnapshot {
@@ -86,12 +107,24 @@ export function buildModelCatalog(
   ctx: Pick<ExtensionContext, "modelRegistry">,
   externalSnapshots: ReadonlyMap<string, ExternalRuntimeSnapshot> = new Map(),
   quotaByModel: ReadonlyMap<string, number> = new Map(),
+  availability?: ModelAvailabilityState,
 ): ModelCatalogSnapshot {
   const entries: ModelCatalogEntry[] = [];
   const registryModels = listRegistryModels(ctx.modelRegistry);
   for (const model of registryModels) {
     const ref = `pi:${model.provider}/${model.id}`;
     const isLocal = isLikelyLocalProvider(model.provider);
+    const providerState = availability?.unavailableByProvider?.get(model.provider);
+    const modelState = availability?.unavailableByModel?.get(ref);
+    const sawAuthError = providerState?.reason === "auth_error" || modelState?.reason === "auth_error";
+    const sawQuota =
+      quotaByModel.has(ref) || providerState?.reason === "quota_exhausted" || modelState?.reason === "quota_exhausted";
+    const unavailableReason: ModelUnavailableReason | undefined = sawAuthError
+      ? "auth_error"
+      : sawQuota
+        ? "quota_exhausted"
+        : undefined;
+    const transientWarning = !unavailableReason ? availability?.transientWarningByModel?.get(ref)?.reason : undefined;
     entries.push({
       modelRef: ref,
       engine: "pi",
@@ -99,7 +132,10 @@ export function buildModelCatalog(
       modelId: model.id,
       ...(typeof model.contextWindow === "number" ? { contextWindow: model.contextWindow } : {}),
       ...(isLocal ? { localFree: true } : {}),
-      ...(quotaByModel.has(ref) ? { sawQuota: true } : {}),
+      ...(sawQuota ? { sawQuota: true } : {}),
+      ...(sawAuthError ? { sawAuthError: true } : {}),
+      ...(unavailableReason ? { unavailableReason } : {}),
+      ...(transientWarning ? { transientWarning } : {}),
     });
   }
 
@@ -116,12 +152,26 @@ export function buildModelCatalog(
     if (!snapshot.available || snapshot.runtimeId !== "agy") continue;
     for (const model of snapshot.models) {
       const ref = `agy:${model.modelId}`;
+      // Aggregate external runtimes (agy) are scoped strictly per modelRef so one vendor's
+      // quota/auth failure never poisons unrelated model families sharing the agy bridge.
+      const modelState = availability?.unavailableByModel?.get(ref);
+      const sawAuthError = modelState?.reason === "auth_error";
+      const sawQuota = Boolean(model.sawQuota) || quotaByModel.has(ref) || modelState?.reason === "quota_exhausted";
+      const unavailableReason: ModelUnavailableReason | undefined = sawAuthError
+        ? "auth_error"
+        : sawQuota
+          ? "quota_exhausted"
+          : undefined;
+      const transientWarning = !unavailableReason ? availability?.transientWarningByModel?.get(ref)?.reason : undefined;
       entries.push({
         modelRef: ref,
         engine: "agy",
         modelId: model.modelId,
         ...(model.contextWindow !== undefined ? { contextWindow: model.contextWindow } : {}),
-        ...(model.sawQuota || quotaByModel.has(ref) ? { sawQuota: true } : {}),
+        ...(sawQuota ? { sawQuota: true } : {}),
+        ...(sawAuthError ? { sawAuthError: true } : {}),
+        ...(unavailableReason ? { unavailableReason } : {}),
+        ...(transientWarning ? { transientWarning } : {}),
       });
     }
   }
@@ -176,7 +226,9 @@ export function formatModelCatalogSummary(catalog: ModelCatalogSnapshot, maxEntr
     const tags: string[] = [];
     if (entry.contextWindow) tags.push(`ctx=${entry.contextWindow}`);
     if (entry.localFree) tags.push("local/free");
-    if (entry.sawQuota) tags.push("sawQuota");
+    if (entry.sawAuthError || entry.unavailableReason === "auth_error") tags.push("authError");
+    if (entry.sawQuota || entry.unavailableReason === "quota_exhausted") tags.push("sawQuota");
+    if (entry.transientWarning && !entry.unavailableReason) tags.push(`recent:${entry.transientWarning}`);
     const suffix = tags.length > 0 ? ` (${tags.join(", ")})` : "";
     lines.push(`- ${entry.modelRef}${suffix}`);
   }

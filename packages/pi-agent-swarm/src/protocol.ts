@@ -27,7 +27,7 @@ const ACK_CODES = new Set<SwarmAckCode>(
 );
 
 const MESSAGE_KEYS = keySet(
-  "expiresAt fromCwd fromName fromSessionId id issuedAt kind launchId mode replyTo text toSessionId",
+  "expiresAt fromCwd fromName fromSessionId id issuedAt kind launchId mode replyTo taskStatus text toSessionId",
 );
 const PEER_DESCRIPTION_KEYS = keySet(
   "acceptsRequests color cwd endpointId launchId name pid protocolVersion sessionId",
@@ -69,6 +69,7 @@ export interface SwarmMessage {
   replyTo?: string;
   launchId?: string;
   kind?: SwarmMessageKind;
+  taskStatus?: "working" | "completed";
 }
 
 export interface SwarmPeerDescription {
@@ -289,6 +290,9 @@ export function validateMessage(value: unknown): SwarmMessage {
   if (value.kind === "handoff" && mode !== "notify") {
     throw new Error("Pi Agent Swarm handoff must be a notify control message");
   }
+  if (value.taskStatus !== undefined && value.taskStatus !== "working" && value.taskStatus !== "completed") {
+    throw new Error("Pi Agent Swarm message taskStatus is invalid");
+  }
   if (mode === "reply" && !replyTo) throw new Error("Pi Agent Swarm reply requires a reply message id");
   if (mode === "kickoff" && !launchId) throw new Error("Pi Agent Swarm kickoff requires a launch id");
   return {
@@ -304,6 +308,7 @@ export function validateMessage(value: unknown): SwarmMessage {
     ...(replyTo ? { replyTo } : {}),
     ...(launchId ? { launchId } : {}),
     ...(value.kind !== undefined ? { kind: value.kind as SwarmMessageKind } : {}),
+    ...(value.taskStatus !== undefined ? { taskStatus: value.taskStatus } : {}),
   };
 }
 

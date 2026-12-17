@@ -38,6 +38,7 @@ export function createPiSwarmExtension(dependencies: PiSwarmDependencies = {}): 
     });
     pi.on("message_end", async (event, ctx) => {
       controller.leaderRuntime.observeMessageEnd(event, ctx);
+      controller.observeWorkerMessageEnd(event, ctx);
     });
     pi.on("tool_call", async (event, _ctx) => {
       return controller.beforeToolCall(event);

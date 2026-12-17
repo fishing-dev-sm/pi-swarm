@@ -89,10 +89,11 @@ class SpawnTransport implements SwarmTransportPort {
   }
 }
 
-function harness(options: { ready?: boolean; launchError?: Error } = {}) {
+function harness(options: { ready?: boolean; launchError?: Error; closeError?: Error } = {}) {
   const mock = createMockPi();
   const transports: SpawnTransport[] = [];
   const externalSplitCalls: Parameters<SwarmTerminalPort["spawnSplit"]>[0][] = [];
+  const closedTerminalIds: string[] = [];
   let now = 1_800_000_000_000;
   let externalCreated = 0;
   let launcherCleaned = false;
@@ -141,6 +142,10 @@ function harness(options: { ready?: boolean; launchError?: Error } = {}) {
       return {
         assertAvailable: async () => "alacritty",
         spawnSplit,
+        closeSplit: async (terminalId: string) => {
+          closedTerminalIds.push(terminalId);
+          if (options.closeError) throw options.closeError;
+        },
       };
     },
     resolveInvocation: (args) => {
@@ -172,6 +177,7 @@ function harness(options: { ready?: boolean; launchError?: Error } = {}) {
     deps,
     transports,
     splitCalls: externalSplitCalls,
+    closedTerminalIds,
     launcherEnvironments,
     invocationCalls,
     get externalCreated() {
@@ -726,6 +732,45 @@ test("spawn appends configured workerPiArgs at the tail of the Pi invocation", a
   });
   assert.equal(runtime.invocationCalls.length, 1);
   assert.deepEqual(runtime.invocationCalls[0], ["--name", "unattended-worker", "--auto-approve", "--verbose"]);
+  await controller.sessionShutdown({ reason: "quit" }, context.ctx);
+});
+
+test("spawn closes orphan external terminal window when child readiness wait times out", async () => {
+  const runtime = harness({ ready: false });
+  const controller = new SwarmController(runtime.mock.pi, runtime.deps);
+  const context = createMockContext({
+    mode: "tui",
+    hasUI: true,
+    cwd: "/project",
+    confirm: async () => true,
+  });
+  await controller.sessionStart({ reason: "startup" }, context.ctx);
+  await controller.activateLeaderForUser(context.ctx, "test timeout cleanup");
+  await assert.rejects(
+    () => controller.spawn(context.ctx, { name: "env-probe", task: "Inspect env" }),
+    /did not become ready/iu,
+  );
+  assert.deepEqual(runtime.closedTerminalIds, ["external-child"]);
+  assert.equal(runtime.launcherCleaned, true);
+  await controller.sessionShutdown({ reason: "quit" }, context.ctx);
+});
+
+test("spawn still surfaces original readiness error even if closing orphan terminal throws", async () => {
+  const runtime = harness({ ready: false, closeError: new Error("window already gone") });
+  const controller = new SwarmController(runtime.mock.pi, runtime.deps);
+  const context = createMockContext({
+    mode: "tui",
+    hasUI: true,
+    cwd: "/project",
+    confirm: async () => true,
+  });
+  await controller.sessionStart({ reason: "startup" }, context.ctx);
+  await controller.activateLeaderForUser(context.ctx, "test close error resilience");
+  await assert.rejects(
+    () => controller.spawn(context.ctx, { name: "env-probe-2", task: "Inspect env" }),
+    /did not become ready/iu,
+  );
+  assert.deepEqual(runtime.closedTerminalIds, ["external-child"]);
   await controller.sessionShutdown({ reason: "quit" }, context.ctx);
 });
 
