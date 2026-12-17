@@ -1,5 +1,15 @@
 # pi-agent-swarm
 
+## 1.1.0
+
+### Minor Changes
+
+- - Exempt `lead.json` from endpoint manifest scanning (fixing persistent `invalid_manifest` false positives) and clean up stale `lead.json.tmp-*` files.
+  - Narrow `isDeadEndpointError()` to `ENOENT` / `ECONNREFUSED` so live peers returning `ECONNRESET` or `ETIMEDOUT` never have their manifest or socket deleted.
+  - Keep backward compatibility with pre-`taskStatus` v3 peers by stripping `taskStatus` on `ECONNRESET` retry and caching compatible endpoints.
+  - Return explicit v3-compatible `delivery_failed` acknowledgements for post-authentication validation errors, and surface external worker reply delivery failures to local UI and structured ledger (`error_code`).
+  - Include leader orchestration guard, design-QC gating, hotpath optimizations and invariant fixes, leader lineage rollback recovery with branch inheritance, and worker error reporting.
+
 ## 1.0.0
 
 ### Major Release — Independent `pi-swarm` Architecture
