@@ -1,6 +1,6 @@
 # 🚀 Pi Agent Swarm — Launch and Connect Local Pi Sessions
 
-[![npm](https://img.shields.io/npm/v/pi-agent-swarm)](https://www.npmjs.com/package/pi-agent-swarm) [![Pi extension](https://img.shields.io/badge/Pi-extension-blue)](https://pi.dev) [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
+[![npm](https://img.shields.io/npm/v/pi-agent-swarm)](https://www.npmjs.com/package/pi-agent-swarm) [![Pi extension](https://img.shields.io/badge/Pi-extension-blue)](https://pi.dev) [![License: MITNC-1.0 + MIT](https://img.shields.io/badge/license-MITNC--1.0%20%2B%20MIT-red.svg)](./LICENSE)
 
 Launch another Pi process in an external terminal window without replacing the current session.
 You can also connect trusted local Pi sessions for bounded notifications and one-turn requests.
@@ -309,5 +309,5 @@ Pi extension, Pi Agent Swarm, Pi sessions, external terminal, tiling window mana
 
 ## 📄 License
 
-MIT.
+MITNC-1.0 (fishing-dev-sm) + MIT (upstream). See [LICENSE](./LICENSE).
 See [`LICENSE`](./LICENSE).

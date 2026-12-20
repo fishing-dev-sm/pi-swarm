@@ -1,6 +1,6 @@
 # 🪟 Pi Swarm（`pi-agent-swarm` v1.0.0）
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE) [![Pi extension](https://img.shields.io/badge/Pi-extension-blue)](https://pi.dev)
+[![License: MITNC-1.0 + MIT](https://img.shields.io/badge/license-MITNC--1.0%20%2B%20MIT-red.svg)](./LICENSE) [![Pi extension](https://img.shields.io/badge/Pi-extension-blue)](https://pi.dev)
 
 <p align="center">
   <a href="README.md">English</a> |
@@ -60,4 +60,4 @@ scripts/                        构建校验、打包与终端底栏仿真脚本
 
 ## 📄 许可证
 
-MIT。见 [`LICENSE`](./LICENSE)。
+MITNC-1.0 (fishing-dev-sm) + MIT (upstream)。见 [`LICENSE`](./LICENSE)。

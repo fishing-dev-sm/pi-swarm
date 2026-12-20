@@ -1,6 +1,6 @@
 # 🪟 Pi Agent Swarm
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE) [![Pi extension](https://img.shields.io/badge/Pi-extension-blue)](https://pi.dev)
+[![License: MITNC-1.0 + MIT](https://img.shields.io/badge/license-MITNC--1.0%20%2B%20MIT-red.svg)](./LICENSE) [![Pi extension](https://img.shields.io/badge/Pi-extension-blue)](https://pi.dev)
 
 <p align="center">
   <a href="README.md">English</a> |
@@ -87,4 +87,4 @@ packages/                 Полный апстрим-монорепозитор
 
 ## 📄 Лицензия
 
-MIT. См. [`LICENSE`](./LICENSE).
+MITNC-1.0 (fishing-dev-sm) + MIT (upstream). См. [`LICENSE`](./LICENSE).

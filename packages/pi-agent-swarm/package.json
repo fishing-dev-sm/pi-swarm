@@ -3,7 +3,7 @@
   "version": "1.1.0",
   "description": "Window-manager-native agent swarm for the Pi Coding Agent — every agent runs as a real terminal window under a tiling window manager.",
   "type": "module",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "private": false,
   "keywords": [
     "pi-package",
